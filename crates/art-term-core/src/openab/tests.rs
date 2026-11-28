@@ -517,7 +517,6 @@ fn development_mode_defaults_off_and_survives_connection_saves() {
                 expected_revision: host.revision,
             }],
             true,
-            None,
         )
         .unwrap();
     let preview = reopened.preview_import(payload).unwrap();
@@ -1318,7 +1317,6 @@ fn single_toml_missing_credential_edit_export_import_and_fill() {
                 expected_revision: p.revision,
             }],
             true,
-            None,
         )
         .unwrap();
     assert!(payload.entries[0].credential.is_none());
@@ -1330,7 +1328,6 @@ fn single_toml_missing_credential_edit_export_import_and_fill() {
                 expected_revision: p.revision,
             }],
             true,
-            None,
         )
         .unwrap();
     assert!(super::transfer::encode(
@@ -1815,7 +1812,6 @@ fn connection_alias_roundtrip_defaults_and_transfer_order() {
                 },
             ],
             true,
-            None,
         )
         .unwrap();
     assert_eq!(
@@ -1927,7 +1923,6 @@ fn screen_order_preserves_tokens_and_export_order() {
                 },
             ],
             true,
-            None,
         )
         .unwrap();
     assert_eq!(

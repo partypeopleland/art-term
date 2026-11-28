@@ -405,8 +405,7 @@ fn unique_origin_capacity_and_supplemental_credentials() {
                 id: before[0].id.clone(),
                 expected_revision: 999
             }],
-            false,
-            None
+            false
         )
         .is_err());
 }
@@ -466,11 +465,7 @@ fn mixed_batch_metadata_none_and_existing_file_save_failure() {
             expected_revision: p.revision,
         })
         .collect();
-    let b = encode(
-        restored.export_snapshot(&select, false, None).unwrap(),
-        None,
-    )
-    .unwrap();
+    let b = encode(restored.export_snapshot(&select, false).unwrap(), None).unwrap();
     let public = decoded(&b, "");
     assert_eq!(public.entries.len(), 2);
     assert_eq!(public.entries[0].metadata, ConnectionMetadata::default());
@@ -496,7 +491,7 @@ fn mixed_batch_metadata_none_and_existing_file_save_failure() {
     }
 }
 #[test]
-fn public_export_never_unseals_and_ignores_captured_catalog() {
+fn public_export_never_unseals_and_omits_stored_metadata() {
     struct NoUnseal;
     impl CredentialCipher for NoUnseal {
         fn seal(&self, _: &Secret, _: &CredentialContext) -> Result<Vec<u8>, ApiError> {
@@ -515,30 +510,15 @@ fn public_export_never_unseals_and_ignores_captured_catalog() {
             Secret::new("fictional".into()).unwrap(),
         )
         .unwrap();
-    let metadata = payload(false).entries.remove(0).metadata;
-    let catalog = crate::connections::Connections {
-        generation: "fixture".into(),
-        migration_warnings: vec![],
-        connections: vec![crate::connections::Connection {
-            id: "fixture".into(),
-            name: "Fixture".into(),
-            openab_pty_url: profile.base_url.clone(),
-            metadata: metadata.clone(),
-        }],
-    };
     let selected = [ExportSelection {
         kind: crate::openab::profiles::TransferKind::Host,
         id: profile.id,
         expected_revision: profile.revision,
     }];
-    let p = store
-        .export_snapshot(&selected, false, Some(&catalog))
-        .unwrap();
+    let p = store.export_snapshot(&selected, false).unwrap();
     assert_eq!(p.entries[0].metadata, ConnectionMetadata::default());
     assert!(p.entries[0].credential.is_none());
-    assert!(store
-        .export_snapshot(&selected, true, Some(&catalog))
-        .is_err());
+    assert!(store.export_snapshot(&selected, true).is_err());
 }
 
 #[test]
@@ -715,7 +695,7 @@ fn mixed_screen_import_atomic_reseal_public_export_and_full_source_cas() {
         },
     ];
     cipher.unseals.store(0, Ordering::SeqCst);
-    let p = store.export_snapshot(&selected, false, None).unwrap();
+    let p = store.export_snapshot(&selected, false).unwrap();
     assert_eq!(cipher.unseals.load(Ordering::SeqCst), 0);
     assert!(p.desktops[0].token.is_none());
     let public = encode(p, None).unwrap();
@@ -725,7 +705,7 @@ fn mixed_screen_import_atomic_reseal_public_export_and_full_source_cas() {
     let destination_path = dir.path().join("destination.toml");
     let destination =
         HostStore::load(destination_path.clone(), destination_cipher.clone()).unwrap();
-    let p = store.export_snapshot(&selected, true, None).unwrap();
+    let p = store.export_snapshot(&selected, true).unwrap();
     let p = destination.preview_import(p).unwrap();
     let s = choices(&p, ImportAction::Add);
     let imported = destination.apply_import(p, s).unwrap();
