@@ -298,7 +298,12 @@ async fn gui_update_check(app: tauri::AppHandle) -> Reply<UpdateCheckDto> {
     let client = art_term_core::release::ReleaseClient::new()
         .map_err(|error| GuiError::Plain(error.to_string()))?;
     match client
-        .check_for_update(art_term_core::release::Platform::Windows, &current)
+        .check_for_update(&current, |version| {
+            vec![
+                format!("art-term-{version}-windows-x64-setup.exe"),
+                art_term_core::release::LATEST_JSON_NAME.to_string(),
+            ]
+        })
         .await
     {
         Ok(art_term_core::release::UpdateStatus::Available { latest, .. }) => {

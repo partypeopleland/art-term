@@ -193,7 +193,12 @@ async fn mobile_update_check(app: AppHandle) -> Result<UpdateCheckDto, String> {
     let client = art_term_core::release::ReleaseClient::new()
         .map_err(update_error)?;
     match client
-        .check_for_update(art_term_core::release::Platform::Android, &current)
+        .check_for_update(&current, |version| {
+            vec![
+                format!("art-term-{version}-android-arm64.apk"),
+                art_term_core::release::SHA256SUMS_NAME.to_string(),
+            ]
+        })
         .await
         .map_err(update_error)?
     {
@@ -221,7 +226,12 @@ async fn mobile_update_install(
     let client = art_term_core::release::ReleaseClient::new()
         .map_err(update_error)?;
     let status = client
-        .check_for_update(art_term_core::release::Platform::Android, &current)
+        .check_for_update(&current, |version| {
+            vec![
+                format!("art-term-{version}-android-arm64.apk"),
+                art_term_core::release::SHA256SUMS_NAME.to_string(),
+            ]
+        })
         .await
         .map_err(update_error)?;
     let art_term_core::release::UpdateStatus::Available { release, .. } = status else {
