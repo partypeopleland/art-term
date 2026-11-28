@@ -7,7 +7,6 @@ mod browser;
 mod dpapi;
 #[path = "../shared/instance_desktops.rs"]
 mod instance_desktops;
-use art_term_core::instance_restore;
 #[path = "../shared/runtime_hosts.rs"]
 mod runtime_hosts;
 #[path = "../shared/runtime_sessions.rs"]

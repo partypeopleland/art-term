@@ -1,4 +1,4 @@
-use art_term_core::instance_restore;
+use art_term_core::openab::broker::{BrokerStatus, RestoreError, RestorePlan};
 
 use art_term_core::{
     instance_mcp::DesktopProfile,
@@ -28,6 +28,12 @@ fn profile(id: &str, revision: u64, url: &str) -> DesktopProfile {
 }
 fn status(profile: &DesktopProfile, url: Option<&str>) -> Value {
     json!({"ok":true,"adapters":1,"targets":[{"id":profile.id,"revision":profile.revision,"generation":7}],"urls":[url]})
+}
+fn parsed(raw: &Value) -> BrokerStatus {
+    BrokerStatus::parse_status(&raw.to_string()).unwrap()
+}
+fn resolve(raw: &Value, desktops: &[DesktopProfile]) -> Result<Option<RestorePlan>, RestoreError> {
+    RestorePlan::resolve(&parsed(raw), desktops)
 }
 #[test]
 fn actual_export_import_restores_both_directions_without_adopting_foreign_identity() {
@@ -72,81 +78,101 @@ fn actual_export_import_restores_both_directions_without_adopting_foreign_identi
     assert_ne!(imported.id, original.id);
     for (remote, local) in [(&original, &imported), (&imported, &original)] {
         let current = status(remote, Some(&remote.mcp_url));
-        let resolved = instance_restore::resolve(&current, &[local.clone()])
+        let plan = resolve(&current, std::slice::from_ref(local))
             .unwrap()
             .unwrap();
-        assert_eq!(resolved.profile, *local);
-        assert_eq!(
-            resolved.broker_targets,
-            current["targets"].as_array().unwrap().clone()
-        );
+        assert_eq!(plan.profile(), local);
+        assert_eq!(plan.expected_targets().len(), 1);
+        assert_eq!(plan.expected_targets()[0].id, remote.id);
+        assert_eq!(plan.expected_targets()[0].revision, remote.revision);
     }
 }
 #[test]
 fn legacy_exact_identity_restores_but_unknown_identity_requires_explicit_selection() {
     let local = profile("local", 3, "https://fixture.example.invalid/mcp");
-    assert!(
-        instance_restore::resolve(&status(&local, None), &[local.clone()])
-            .unwrap()
-            .is_some()
-    );
+    assert!(resolve(&status(&local, None), std::slice::from_ref(&local))
+        .unwrap()
+        .is_some());
     let foreign = profile("foreign", 3, &local.mcp_url);
-    assert!(instance_restore::resolve(&status(&foreign, None), &[local]).is_err());
+    assert_eq!(
+        resolve(&status(&foreign, None), &[local]),
+        Err(RestoreError::Unverifiable)
+    );
 }
 #[test]
 fn stale_revision_is_rejected_instead_of_clearing_live_broker() {
     let local = profile("local", 3, "https://fixture.example.invalid/mcp");
     let remote = profile("local", 2, &local.mcp_url);
-    assert!(instance_restore::resolve(&status(&remote, Some(&remote.mcp_url)), &[local]).is_err());
+    assert_eq!(
+        resolve(&status(&remote, Some(&remote.mcp_url)), &[local]),
+        Err(RestoreError::RevisionMismatch)
+    );
 }
 
 #[test]
-fn restore_completion_rejects_cancel_close_changed_profile_and_changed_broker() {
+fn restore_completion_rejects_changed_profile_and_changed_broker() {
     let local = profile("local", 3, "https://fixture.example.invalid/mcp");
     let original = status(&local, Some(&local.mcp_url));
     let resolve = || {
-        instance_restore::resolve(&original, &[local.clone()])
+        resolve(&original, std::slice::from_ref(&local))
             .unwrap()
             .unwrap()
     };
     assert_eq!(
-        resolve().confirm(&original, &local, 8, 8, false).unwrap(),
+        resolve().confirm(&parsed(&original), &local).unwrap(),
         local
     );
-    assert!(resolve().confirm(&original, &local, 8, 9, false).is_err());
-    assert!(resolve().confirm(&original, &local, 8, 8, true).is_err());
     for latest in [
         profile("local", 4, &local.mcp_url),
         profile("local", 3, "https://other.example.invalid/mcp"),
     ] {
-        assert!(resolve().confirm(&original, &latest, 8, 8, false).is_err());
+        assert_eq!(
+            resolve().confirm(&parsed(&original), &latest),
+            Err(RestoreError::ProfileChanged)
+        );
     }
     let mut changed = original.clone();
     changed["targets"][0]["generation"] = json!(8);
-    assert!(resolve().confirm(&changed, &local, 8, 8, false).is_err());
+    assert_eq!(
+        resolve().confirm(&parsed(&changed), &local),
+        Err(RestoreError::TargetsChanged)
+    );
     changed = original.clone();
     changed["targets"][0] = Value::Null;
-    assert!(resolve().confirm(&changed, &local, 8, 8, false).is_err());
+    assert_eq!(
+        resolve().confirm(&parsed(&changed), &local),
+        Err(RestoreError::TargetsChanged)
+    );
     changed = original.clone();
     changed["urls"][0] = json!("https://other.example.invalid/mcp");
-    assert!(resolve().confirm(&changed, &local, 8, 8, false).is_err());
+    assert_eq!(
+        resolve().confirm(&parsed(&changed), &local),
+        Err(RestoreError::TargetsChanged)
+    );
 }
 #[test]
 fn unknown_ambiguous_mismatched_and_malformed_assignments_are_rejected() {
     let local = profile("local", 3, "https://fixture.example.invalid/mcp");
     let foreign = profile("foreign", 1, &local.mcp_url);
     let duplicate = profile("duplicate", 1, &local.mcp_url);
-    assert!(instance_restore::resolve(&status(&foreign, Some(&foreign.mcp_url)), &[]).is_err());
-    assert!(instance_restore::resolve(
-        &status(&foreign, Some(&foreign.mcp_url)),
-        &[local.clone(), duplicate]
-    )
-    .is_err());
-    assert!(instance_restore::resolve(
-        &status(&local, Some("https://other.example.invalid/mcp")),
-        &[local.clone()]
-    )
-    .is_err());
+    assert_eq!(
+        resolve(&status(&foreign, Some(&foreign.mcp_url)), &[]),
+        Err(RestoreError::UnknownDesktop)
+    );
+    assert_eq!(
+        resolve(
+            &status(&foreign, Some(&foreign.mcp_url)),
+            &[local.clone(), duplicate]
+        ),
+        Err(RestoreError::UnknownDesktop)
+    );
+    assert_eq!(
+        resolve(
+            &status(&local, Some("https://other.example.invalid/mcp")),
+            std::slice::from_ref(&local)
+        ),
+        Err(RestoreError::SourceMismatch)
+    );
     let valid = status(&local, Some(&local.mcp_url));
     for (key, value) in [
         ("adapters", json!(0)),
@@ -160,12 +186,33 @@ fn unknown_ambiguous_mismatched_and_malformed_assignments_are_rejected() {
     ] {
         let mut broken = valid.clone();
         broken[key] = value;
-        assert!(instance_restore::resolve(&broken, &[local.clone()]).is_err());
+        assert!(
+            BrokerStatus::parse_status(&broken.to_string()).is_err(),
+            "accepted {broken}"
+        );
     }
-    assert!(instance_restore::resolve(
+    assert!(resolve(
         &json!({"ok":true,"adapters":1,"targets":[null],"urls":[null]}),
-        &[local]
+        std::slice::from_ref(&local)
     )
     .unwrap()
     .is_none());
+    // Adapters disagreeing on identity or mixing assigned/empty targets is
+    // inconsistent rather than a parse failure.
+    let mut mixed = valid.clone();
+    mixed["adapters"] = json!(2);
+    mixed["targets"] = json!([valid["targets"][0], null]);
+    mixed["urls"] = json!([local.mcp_url, null]);
+    assert_eq!(
+        resolve(&mixed, std::slice::from_ref(&local)),
+        Err(RestoreError::Inconsistent)
+    );
+    // An assignment without any URL and no local id match cannot be verified.
+    assert_eq!(
+        resolve(
+            &json!({"ok":true,"adapters":1,"targets":[{"id":"ghost","revision":1,"generation":2}],"urls":[null]}),
+            &[local]
+        ),
+        Err(RestoreError::Unverifiable)
+    );
 }

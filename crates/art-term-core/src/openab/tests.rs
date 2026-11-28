@@ -672,8 +672,9 @@ fn wss_notice(offset: u64) -> tokio_tungstenite::tungstenite::Message {
 #[tokio::test]
 async fn preview_explicit_create_conflict_disarms_cleanup_and_never_attaches() {
     use super::{
-        screenshot::{self, Mode, ShellOwnership},
+        screenshot::{self, Mode},
         session::SessionError,
+        ShellOwnership,
     };
     #[derive(Default)]
     struct Owned(std::sync::atomic::AtomicUsize);
@@ -708,12 +709,16 @@ async fn preview_explicit_create_conflict_disarms_cleanup_and_never_attaches() {
 #[tokio::test]
 async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
     use super::{
-        screenshot::{self, Mode, ShellOwnership},
+        screenshot::{self, Mode},
         session::SessionError,
+        ShellOwnership,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[derive(Default)]
-    struct Owned(std::sync::Mutex<std::collections::HashSet<String>>);
+    struct Owned(
+        std::sync::Mutex<std::collections::HashSet<String>>,
+        tokio::sync::Notify,
+    );
     impl ShellOwnership for Owned {
         fn mark(&self, name: &str) -> Result<(), SessionError> {
             self.0.lock().unwrap().insert(name.into());
@@ -721,6 +726,7 @@ async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
         }
         fn unmark(&self, name: &str) {
             self.0.lock().unwrap().remove(name);
+            self.1.notify_one();
         }
     }
     let identity = tls_identity("127.0.0.1", false);
@@ -809,6 +815,11 @@ async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
     .unwrap();
     assert!(matches!(result, Err(SessionError::Cancelled)));
     server.await.unwrap();
+    // Cancel during attach drops the open future; the bounded background
+    // DELETE still owns cleanup, so wait for the mark release.
+    tokio::time::timeout(std::time::Duration::from_secs(5), ownership.1.notified())
+        .await
+        .unwrap();
     assert!(ownership.0.lock().unwrap().is_empty());
 }
 #[tokio::test]

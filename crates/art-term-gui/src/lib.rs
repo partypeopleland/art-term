@@ -7,8 +7,6 @@ mod android_operator;
 #[path = "shared/instance_desktops.rs"]
 mod instance_desktops;
 #[cfg(target_os = "android")]
-use art_term_core::instance_restore;
-#[cfg(target_os = "android")]
 #[path = "platform/android/mobile.rs"]
 mod mobile;
 #[cfg(target_os = "android")]

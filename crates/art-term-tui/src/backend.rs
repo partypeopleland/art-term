@@ -14,9 +14,8 @@ use art_term_core::{
             ExportSelection, HostProfile, HostSnapshot, HostStore, ImportAction, ImportDetails,
             ImportPreview, ImportSelection, TransferKind,
         },
-        screenshot::ShellOwnership,
         session::{SessionBinding, SessionError, SessionHandle},
-        transfer,
+        transfer, ShellOwnership,
     },
 };
 
