@@ -2634,7 +2634,7 @@ fn remigration_after_removing_all_desktops_keeps_the_original_backup() {
 }
 
 #[test]
-fn custom_catalog_name_gets_its_own_backup_and_lock() {
+fn custom_catalog_name_gets_its_own_backup_and_shared_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("custom.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
@@ -2825,6 +2825,55 @@ fn writer_lock_serializes_concurrent_saves() {
         .unwrap());
     handle.join().unwrap();
     assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("blocked.test"));
+}
+
+#[test]
+fn sibling_catalogs_share_the_same_writer_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two DIFFERENT catalogs in the same directory must contend on the
+    // same `.art-term-lock/lock` — the lock is per parent directory,
+    // not per catalog.
+    let store_a = HostStore::load(dir.path().join("a.toml"), Arc::new(FixtureCipher)).unwrap();
+    let store_b =
+        Arc::new(HostStore::load(dir.path().join("b.toml"), Arc::new(FixtureCipher)).unwrap());
+    store_a
+        .add("Host".into(), "https://a.test".into(), secret())
+        .unwrap();
+    store_b
+        .add("Host".into(), "https://b.test".into(), secret())
+        .unwrap();
+    let lock_path = dir.path().join(".art-term-lock").join("lock");
+    assert!(lock_path.exists());
+    // Hold the advisory lock on a raw fd; catalog B's save must wait
+    // even though catalog A is not involved in this save at all.
+    let blocker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    blocker.lock().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+    let worker = store_b.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = ready_tx.send(());
+        let result = worker.add("Blocked".into(), "https://blocked.test".into(), secret());
+        let _ = done_tx.send(result.is_ok());
+    });
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(done_rx
+        .recv_timeout(std::time::Duration::from_millis(300))
+        .is_err());
+    blocker.unlock().unwrap();
+    assert!(done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap());
+    handle.join().unwrap();
+    assert!(std::fs::read_to_string(dir.path().join("b.toml"))
         .unwrap()
         .contains("blocked.test"));
 }

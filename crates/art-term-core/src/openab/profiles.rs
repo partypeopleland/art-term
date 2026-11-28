@@ -281,9 +281,9 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
     source.map(|bytes| Sha256::digest(bytes).to_vec())
 }
 /// Win32 strips trailing dots and spaces from every path component, so
-/// a catalog named `x.art-term-lock.` resolves to `x.art-term-lock` —
-/// inside the reserved namespace — while its literal spelling fails a
-/// naive suffix check. Normalize the final component the same way
+/// a catalog named `.art-term-lock.` resolves to `.art-term-lock` —
+/// the reserved lock-directory name — while its literal spelling
+/// fails a naive check. Normalize the final component the same way
 /// Win32 does before sidecar derivation so `foo.` derives `foo`'s
 /// sidecars (Windows cannot distinguish them anyway). Other platforms
 /// keep names verbatim — trailing dots are legal there.
@@ -956,10 +956,11 @@ impl HostStore {
     /// Arms a one-shot fault for the next `persist_bytes` call. The
     /// closure runs inside the persist attempt while the caller still
     /// holds the store state lock AND the writer lock — it must not
-    /// call back into THIS store, and must not run `save` on another
-    /// `HostStore` for the SAME catalog path (it would block on the
-    /// writer lock forever). Simulate external writers with plain file
-    /// writes instead.
+    /// call back into THIS store, and must not run `save` on ANY
+    /// `HostStore` whose catalog lives in the SAME directory: the
+    /// writer lock is shared per parent directory, so a sibling
+    /// catalog's save would block on it forever too. Simulate external
+    /// writers with plain file writes instead.
     #[cfg(test)]
     pub(crate) fn arm_persist_fault(
         &self,
