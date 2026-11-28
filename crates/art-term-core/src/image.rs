@@ -152,11 +152,13 @@ pub fn validate_base64(mime: &str, encoded: &str) -> Result<ValidatedImage, Imag
     validated_from(kind, &bytes)
 }
 
-/// Shared envelope extraction for MCP `call` tool results: unwraps
-/// `result`, rejects tool errors, and requires exactly one `type: "image"`
-/// entry in `content[]`. Returns the MIME kind and the raw base64 payload.
+/// Envelope extraction for MCP `call` tool results: `result` must be the
+/// tool result itself (the transport already unwraps the JSON-RPC `result`
+/// envelope), rejects tool errors, and requires exactly one
+/// `type: "image"` entry in its own `content[]`. A nested `result` field is
+/// never consulted, so a payload cannot smuggle images past the count check.
+/// Returns the MIME kind and the raw base64 payload.
 fn decode_mcp_envelope(result: &Value) -> Result<(ImageMime, &str), ImageError> {
-    let result = result.get("result").unwrap_or(result);
     if result
         .get("isError")
         .and_then(Value::as_bool)
@@ -335,9 +337,41 @@ mod tests {
     }
 
     #[test]
-    fn mcp_envelope_unwraps_result_wrapper() {
+    fn mcp_envelope_rejects_result_wrapper_and_nested_result_fields() {
         let encoded = STANDARD.encode(png(1, 1));
+        // A bare `{result: {...}}` JSON-RPC envelope is not a tool result:
+        // the transport unwraps it before calling, so there is no `content`
+        // at this level.
         let wrapped = serde_json::json!({"result": envelope(&encoded)});
-        assert!(decode_mcp_image(&wrapped).is_ok());
+        assert!(matches!(
+            decode_mcp_image(&wrapped),
+            Err(ImageError::InvalidEnvelope)
+        ));
+        // A nested `result` field inside the tool result must not shadow
+        // the result's own `content`: 0 or 2 top-level images still fail
+        // even when the nested object carries exactly one.
+        for content in [
+            serde_json::json!([]),
+            serde_json::json!([
+                {"type":"image","mimeType":"image/png","data":encoded},
+                {"type":"image","mimeType":"image/png","data":encoded},
+            ]),
+        ] {
+            let shadowed = serde_json::json!({
+                "content": content,
+                "result": envelope(&encoded),
+            });
+            assert!(matches!(
+                decode_mcp_image(&shadowed),
+                Err(ImageError::InvalidEnvelope)
+            ));
+        }
+        // The tool result's own single image still decodes when a `result`
+        // field is also present.
+        let own = serde_json::json!({
+            "content": [{"type":"image","mimeType":"image/png","data":encoded}],
+            "result": {"ignored": true},
+        });
+        assert_eq!(decode_mcp_image(&own).unwrap().mime, ImageMime::Png);
     }
 }

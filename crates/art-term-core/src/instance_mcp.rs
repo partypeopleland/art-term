@@ -99,6 +99,10 @@ struct SseBuffer {
     /// Index of the next byte to examine for a line terminator. Everything
     /// before it is known to contain no resolvable event boundary.
     scan: usize,
+    /// Set when a boundary's second terminator was a trailing `\r` whose
+    /// CR-vs-CRLF length was undecidable: the event is already dispatched,
+    /// and if the next byte is `\n` it belongs to that CRLF and is skipped.
+    pending_lf: bool,
 }
 
 impl SseBuffer {
@@ -106,6 +110,7 @@ impl SseBuffer {
         Self {
             buf: Vec::new(),
             scan: 0,
+            pending_lf: false,
         }
     }
 
@@ -145,6 +150,15 @@ impl SseBuffer {
     /// leave `scan` at the earliest byte that still needs re-examination
     /// (a terminator whose following bytes have not all arrived).
     fn drain(&mut self, eof: bool) -> Vec<Vec<u8>> {
+        // A boundary dispatched on a trailing '\r' consumed through that CR;
+        // a following '\n' is the LF half of its CRLF and must not be scanned
+        // as a new line terminator.
+        if self.pending_lf && !self.buf.is_empty() {
+            self.pending_lf = false;
+            if self.buf[0] == b'\n' {
+                self.buf.remove(0);
+            }
+        }
         let mut events = Vec::new();
         // End offset (in `buf`) of the last completed event; completed
         // events always form a contiguous prefix of `buf`, so `consumed`
@@ -170,11 +184,14 @@ impl SseBuffer {
             let boundary = match self.buf.get(j) {
                 Some(b'\r') | Some(b'\n') => match self.terminator_at(j, eof) {
                     Some(blen) => Some(j + blen),
-                    // The second terminator's length is undecidable yet.
+                    // `buf[j]` is a trailing '\r': whether it resolves as a
+                    // lone CR or the CR of a CRLF, it is certainly the
+                    // blank line's terminator, so the event boundary already
+                    // exists. Dispatch now; `pending_lf` consumes an optional
+                    // following '\n' on the next drain.
                     None => {
-                        self.scan = t;
-                        stalled = true;
-                        break;
+                        self.pending_lf = true;
+                        Some(j + 1)
                     }
                 },
                 // No byte yet to decide whether an empty line follows.
@@ -220,8 +237,10 @@ fn sse_reply(events: &[Vec<u8>], want: u64) -> Result<Option<Value>, McpError> {
         let Ok(text) = std::str::from_utf8(event) else {
             continue;
         };
+        // SSE fields may be separated by CRLF, LF, or a bare CR; split on
+        // every terminator byte (`str::lines` ignores lone CR).
         let data = text
-            .lines()
+            .split(['\r', '\n'])
             .filter_map(|l| l.strip_prefix("data:").map(str::trim_start))
             .collect::<Vec<_>>()
             .join("\n");
@@ -635,6 +654,83 @@ mod tests {
         });
         (url, task)
     }
+
+    /// Same handshake as `fixture`, but a `tools/call` response sends its
+    /// headers immediately and then drips SSE body fragments every
+    /// `interval` until the client goes away — exercises a per-request
+    /// timeout that must cover a slow stream body, not just slow headers.
+    async fn drip_fixture(interval: Duration) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).await.unwrap();
+                    raw.push(byte[0]);
+                }
+                let header = String::from_utf8(raw).unwrap();
+                if header.starts_with("DELETE") {
+                    methods.push("DELETE".into());
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    return methods;
+                }
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let method = request["method"].as_str().unwrap();
+                methods.push(method.into());
+                if method == "notifications/initialized" {
+                    stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                    continue;
+                }
+                if method == "initialize" {
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"].clone(),"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}});
+                    let body = format!("event: message\r\ndata: {reply}\r\n\r\n");
+                    stream
+                        .write_all(
+                            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: native-fixture-session\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                assert_eq!(method, "tools/call");
+                // Headers now; body fragments dribble until the client
+                // times out and drops the connection.
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: native-fixture-session\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                loop {
+                    tokio::time::sleep(interval).await;
+                    if stream.write_all(b"data: dribble\r\n").await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (url, task)
+    }
+
     #[tokio::test]
     async fn direct_screenshot_negotiates_json_and_sse_without_tools_list() {
         for sse in [false, true] {
@@ -715,6 +811,44 @@ mod tests {
         task.abort();
     }
     #[tokio::test]
+    async fn per_request_timeout_covers_slow_sse_body_not_just_headers() {
+        // Headers arrive instantly but the SSE body drips forever: the
+        // budget must expire mid-stream, proving it covers the whole
+        // request rather than only time-to-first-byte.
+        let (url, task) = drip_fixture(Duration::from_millis(30)).await;
+        let mut m = Mcp::connect(snapshot(url)).await.unwrap();
+        m.next += 1;
+        let body = json!({"jsonrpc":"2.0","id":m.next,"method":"tools/call","params":{"name":"screenshot","arguments":{}}});
+        assert!(matches!(
+            m.request_within(body, Some(m.next), Duration::from_millis(120))
+                .await,
+            Err(McpError::Timeout)
+        ));
+        m.close().await;
+        let methods = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(methods.iter().any(|m| m == "DELETE"));
+    }
+    #[tokio::test]
+    async fn dropping_session_sends_authenticated_delete() {
+        // Cancel after session establishment without close(): Drop must
+        // spawn the background session DELETE while the runtime lives.
+        let (url, task) = fixture(true, false, false, 1, Duration::ZERO).await;
+        {
+            let _m = Mcp::connect(snapshot(url)).await.unwrap();
+        }
+        let methods = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            methods,
+            ["initialize", "notifications/initialized", "DELETE"]
+        );
+    }
+    #[tokio::test]
     async fn direct_http_rejects_untrusted_address() {
         assert!(matches!(
             verify_connection(snapshot("http://192.168.1.1/mcp".into())).await,
@@ -784,10 +918,14 @@ mod tests {
         events.extend(buffer.feed(b"data: one\r"));
         assert!(events.is_empty());
         events.extend(buffer.feed(b"\n\r"));
-        assert!(events.is_empty());
-        events.extend(buffer.feed(b"\ndata: two\n\n"));
-        assert_eq!(events.len(), 2);
+        // "\r\n\r" is already a complete boundary: CRLF ends the line and
+        // the trailing CR is certainly the blank line's terminator.
+        assert_eq!(events.len(), 1);
         assert_eq!(std::str::from_utf8(&events[0]).unwrap(), "data: one");
+        events.extend(buffer.feed(b"\ndata: two\n\n"));
+        // The leading '\n' is the LF half of the pending CRLF and is
+        // consumed, not scanned as another line ending.
+        assert_eq!(events.len(), 2);
         assert_eq!(std::str::from_utf8(&events[1]).unwrap(), "data: two");
     }
 
@@ -807,13 +945,55 @@ mod tests {
         let mut buffer = SseBuffer::new();
         let events = buffer.feed(b"data: x\ndata: y\n\n");
         assert_eq!(events.len(), 1);
-        // "\r\r" is a CR line ending plus an empty CR line; the trailing
-        // '\r' stays undecidable until EOF resolves it as a lone CR.
+        // "\r\r" is a CR line ending plus an empty CR line; the boundary
+        // completes as soon as the second CR arrives, without waiting for
+        // EOF or the next byte.
         let mut buffer = SseBuffer::new();
-        assert!(buffer.feed(b"data: x\r\r").is_empty());
-        let events = buffer.finish();
+        let events = buffer.feed(b"data: x\r\r");
         assert_eq!(events.len(), 1);
         assert_eq!(std::str::from_utf8(&events[0]).unwrap(), "data: x");
+        assert!(buffer.finish().is_empty());
+    }
+
+    #[test]
+    fn sse_buffer_consumes_optional_lf_after_cr_cr_boundary() {
+        // Boundary ends on a trailing '\r': the event dispatches now, and a
+        // following '\n' (the CRLF form) is consumed rather than scanned.
+        let mut buffer = SseBuffer::new();
+        let events = buffer.feed(b"data: x\r\r");
+        assert_eq!(events.len(), 1);
+        let events = buffer.feed(b"\ndata: y\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(std::str::from_utf8(&events[0]).unwrap(), "data: y");
+        assert!(buffer.finish().is_empty());
+        // Same boundary, but the next byte is not '\n': nothing is consumed.
+        let mut buffer = SseBuffer::new();
+        assert_eq!(buffer.feed(b"data: x\r\r").len(), 1);
+        let events = buffer.feed(b"data: y\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(std::str::from_utf8(&events[0]).unwrap(), "data: y");
+    }
+
+    #[test]
+    fn sse_cr_cr_boundary_still_counts_duplicate_ids() {
+        let want = 7u64;
+        let mut buffer = SseBuffer::new();
+        // Two same-id replies in one chunk, the second ending "\r\r": both
+        // events complete in this single feed, so the duplicate is seen.
+        let chunk = b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\r\r";
+        let events = buffer.feed(chunk);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(sse_reply(&events, want), Err(McpError::Protocol)));
+    }
+
+    #[test]
+    fn sse_reply_parses_cr_only_field_lines() {
+        // SSE fields may use bare CR line endings; `str::lines` would not
+        // split them, so the reply must still parse to its JSON-RPC result.
+        let event =
+            b"event: message\rdata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"ok\":true}}\r\r";
+        let reply = sse_reply(&[event.to_vec()], 3).unwrap().unwrap();
+        assert_eq!(reply["ok"], true);
     }
 
     #[test]
