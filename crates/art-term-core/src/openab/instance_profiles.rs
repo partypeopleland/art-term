@@ -210,10 +210,12 @@ impl HostStore {
     /// external edit aborts before the backup is written. First writer
     /// wins: an existing backup is never overwritten, republished, or
     /// deleted — after validation it stays untouched even when it holds
-    /// older bytes than the current catalog. Returns whether THIS call
-    /// created the file, so `save` can roll it back when the catalog
-    /// persist fails — the backup may only exist for a catalog that
-    /// actually migrated.
+    /// older bytes than the current catalog. Documented limitation: a
+    /// user catalog file literally at the backup path is treated as
+    /// the pre-existing backup (first writer wins). Returns whether
+    /// THIS call created the file, so `save` can roll it back when the
+    /// catalog persist fails — the backup may only exist for a catalog
+    /// that actually migrated.
     pub(super) fn backup_before_desktops(
         &self,
         expected: &Option<Vec<u8>>,

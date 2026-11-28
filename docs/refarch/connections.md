@@ -26,7 +26,7 @@ HostStore 是原生層持有的 Runtime 與 Screen 兩個獨立集合；snapshot
 
 檔案不存在、空白、只有註解，或只有 `connections = []` 時，App 正常開啟空清單。可新增第一筆連線，或在全站齒輪的「連線設定」選擇匯入。啟動不建立或改寫檔案；第一次成功新增／匯入 Host 後才建立 schema 5 TOML；有 Screen 時寫 schema 6。Host CRUD／匯入不得遺失 Screen 集合，刪除最後一筆 Host 也不刪 Screen。
 
-Windows 請放在可寫目錄。手動修改或刪除檔案前先關閉 App，再重新開啟；刪除後就是全新空清單。執行期間檔案被外部變更時，舊 snapshot／保存操作會拒絕，避免將記憶體中的舊設定寫回。沒有檔案監看或跨程序寫入鎖，同一檔案只開一個 App。
+Windows 請放在可寫目錄。手動修改或刪除檔案前先關閉 App，再重新開啟；刪除後就是全新空清單。執行期間檔案被外部變更時，舊 snapshot／保存操作會拒絕，避免將記憶體中的舊設定寫回。每次保存會在同目錄建立 `<檔名>.art-term-lock/` 目錄，對其中的 `lock` 空檔取 advisory flock，序列化同一檔案跨程序的寫入；這是合作式鎖，不防惡意同帳號行程，也不做檔案監看。同一檔案仍建議只開一個 App；若該保留目錄名已被一般檔案佔用，保存會回報錯誤而不覆寫。
 
 非空但格式錯誤、讀取失敗或憑證解密失敗會回報錯誤並保留原檔，不當成空清單，也不改讀別處。保存使用同目錄暫存、同步與原子替換，成功後才切換記憶體。
 
@@ -94,7 +94,7 @@ v2 仍要求 auto_discover=false 及空 computers／agents；退役 SSH-only 設
 
 0.1.17 的 `runtime-hosts-v1.json`、舊 bootstrap marker 與平台金鑰保留但不自動遷移。需要沿用時，先在舊版匯出，再於新版匯入。私有 bootstrap 建置開關已退役，設定時建置會拒絕。Android 不再支援建置時嵌入連線或 `-ConfigPath`；透過 App 新增／匯入即可。
 
-新增第一筆 Screen 前，若原 connections.toml 存在，同目錄先建立 `connections.pre-desktops.toml` 備份；Unix 權限為 0600。備份僅建立一次，已有合法私有備份時保留，不覆寫；symlink、非一般檔案或 Unix 下其他帳號可讀寫的備份會拒絕。原設定尚不存在時無舊檔可備份。已有 schema 5 啟動時不改檔，有 Screen 的保存才使用 schema 6，刪除最後一筆 Screen 後保存為 schema 5。新版本保留 Host id／revision 與既有加密 context，Screen token 使用獨立 context。備份也含平台密文，須和原檔一樣保護，不能放 Git。
+新增第一筆 Screen 前，若原 connections.toml 存在，同目錄先建立 `connections.pre-desktops.toml` 備份；Unix 權限為 0600。備份僅建立一次，已有合法私有備份時保留，不覆寫；symlink、非一般檔案或 Unix 下其他帳號可讀寫的備份會拒絕。已知限制：若使用者檔案路徑恰好等於備份檔名，會被視為既有備份保留，不另建副本。原設定尚不存在時無舊檔可備份。已有 schema 5 啟動時不改檔，有 Screen 的保存才使用 schema 6，刪除最後一筆 Screen 後保存為 schema 5。新版本保留 Host id／revision 與既有加密 context，Screen token 使用獨立 context。備份也含平台密文，須和原檔一樣保護，不能放 Git。
 
 降版到不支援 schema 6 的 App 前，關閉 App 並還原新增 Screen 前的備份，或先在新版明確移除 Screen 集合、確認保存為 schema 5；不能為了降版靜默丟棄桌面。還原舊備份也會回復備份後新增／修改的 Host，應先確認差異。跨裝置可匯出含 Screens 的加密搬移檔；這與降版前的完整 TOML 備份用途不同，搬移檔不保留來源平台密文或工作狀態。
 

@@ -318,13 +318,69 @@ fn derived_name(path: &Path, marker: &str) -> PathBuf {
 pub(super) fn backup_path(path: &Path) -> PathBuf {
     derived_name(path, "pre-desktops")
 }
-/// Writer-lock sidecar path, same derivation with a different marker:
-/// `connections.toml` -> `connections.writer-lock.toml`. The distinct
-/// marker makes lock/backup namespace collisions structurally
-/// impossible (previously `<name>.lock` could equal another catalog's
-/// `.pre-desktops` backup).
-fn lock_sidecar_path(path: &Path) -> PathBuf {
-    derived_name(path, "writer-lock")
+/// Writer-lock directory name: the catalog's full file name verbatim
+/// plus `.art-term-lock` (`connections.toml` ->
+/// `connections.toml.art-term-lock/`). A directory path cannot be
+/// atomically replaced by a catalog file save the way a flat sidecar
+/// file could, so no catalog filename can impersonate the lock.
+/// Overlong names fall back to `<truncated>-<sha256-16>.art-term-lock`;
+/// the hash keeps distinct names distinct even when the lossy prefix
+/// merges (only reachable past NAME_MAX, where case-insensitive-
+/// filesystem edge cases are acceptable).
+fn lock_dir_name(path: &Path) -> std::ffi::OsString {
+    const MAX_NAME: usize = 255;
+    const SUFFIX: &str = ".art-term-lock";
+    let file_name = path.file_name().unwrap_or_default();
+    let mut name = file_name.to_os_string();
+    name.push(SUFFIX);
+    if name.len() <= MAX_NAME {
+        return name;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(file_name.as_encoded_bytes());
+    let hash = digest[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let lossy = file_name.to_string_lossy();
+    let budget = MAX_NAME - SUFFIX.len() - 1 - hash.len();
+    let mut end = 0;
+    for (i, c) in lossy.char_indices() {
+        if i + c.len_utf8() > budget {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    std::ffi::OsString::from(format!("{}-{hash}{SUFFIX}", &lossy[..end]))
+}
+fn lock_dir_path(path: &Path) -> PathBuf {
+    path.with_file_name(lock_dir_name(path))
+}
+/// Create (or validate) the per-catalog lock directory: it must be a
+/// real directory — `create_dir` refuses to touch anything else, and a
+/// regular file squatting on the reserved name is a loud `Storage`
+/// error rather than silent replacement. The parent already exists
+/// (the catalog lives beside it), so no intermediates are created.
+/// Unix permissions are tightened to owner-only.
+fn ensure_lock_dir(dir: &Path) -> Result<(), ApiError> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(ApiError::Storage),
+    }
+    let metadata = fs::symlink_metadata(dir).map_err(|_| ApiError::Storage)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ApiError::Storage);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|_| ApiError::Storage)?;
+        }
+    }
+    Ok(())
 }
 
 /// Open the writer-lock sidecar without following a final-component
@@ -722,15 +778,18 @@ impl HostStore {
         *guard = next;
         Ok(())
     }
-    /// Advisory writer lock for this catalog path: an empty lock file
-    /// derived like the backup but with the `writer-lock` marker,
-    /// locked for the whole backup→persist→rollback critical section
-    /// in `save`. Contents are never written — no secrets. A
-    /// pre-existing entry must be a regular file opened without
-    /// following symlinks; loose permissions are tightened in place.
+    /// Advisory writer lock for this catalog path: a per-catalog
+    /// directory `<file-name>.art-term-lock/` containing an empty `lock`
+    /// file, flock'd for the whole backup→persist→rollback critical
+    /// section in `save`. A directory cannot be atomically replaced by
+    /// a catalog save, so no catalog filename can collide with or
+    /// impersonate the lock; if a regular file squats on the reserved
+    /// directory name the save fails loudly with `Storage`. Contents
+    /// are never written — no secrets.
     fn writer_lock(&self) -> Result<std::fs::File, ApiError> {
-        let path = lock_sidecar_path(&self.path);
-        let file = open_lock_sidecar(&path)?;
+        let dir = lock_dir_path(&self.path);
+        ensure_lock_dir(&dir)?;
+        let file = open_lock_sidecar(&dir.join("lock"))?;
         // Blocking acquire: catalog saves are rare and short, so waiting
         // on another writer is correct; only real IO failures are
         // Storage errors.
