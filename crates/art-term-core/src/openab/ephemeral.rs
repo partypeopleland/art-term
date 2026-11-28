@@ -10,6 +10,7 @@ use super::{
 };
 use crate::secret::Secret;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 /// Reserved App-owned Shell name prefix (`mcshot-` + 24 lowercase hex ≤ 32).
 /// Regression scripts across every platform identify App-owned shells by
@@ -53,17 +54,23 @@ pub(crate) struct EphemeralShell {
     handle: Option<SessionHandle>,
 }
 impl EphemeralShell {
-    /// Mark → create → conflict-disarm → grant/session check → attach.
+    /// Mark → create → conflict-disarm → grant/session check → attach, all
+    /// bounded by the single absolute `deadline` supplied by the caller.
     /// `attach` is called as `attach(binding, token, 0, 1)`; fixture-aware
-    /// transports are supplied by the embedding platform. A failed attach
-    /// still awaits one bounded DELETE before returning, matching the
-    /// previous inline-cleanup contract; a dropped future mid-attach falls
-    /// back to the bounded background DELETE in `Drop`.
+    /// transports are supplied by the embedding platform. `cancel`, when
+    /// supplied, aborts the attempt the same way. A failed, cancelled or
+    /// timed-out attempt still awaits one bounded DELETE — with its own
+    /// cleanup deadline — before returning, so the future never resolves
+    /// while cleanup is still in flight and callers may safely join their
+    /// worker afterwards. Dropping the future mid-attempt still falls back
+    /// to the bounded background DELETE in `Drop`.
     pub(crate) async fn open<F, Fut>(
         api: &AdminClient,
         host: HostSnapshot,
         ownership: Arc<dyn ShellOwnership>,
         attach: F,
+        deadline: tokio::time::Instant,
+        cancel: Option<&mut watch::Receiver<u64>>,
     ) -> Result<Self, SessionError>
     where
         F: FnOnce(SessionBinding, Secret, u64, u64) -> Fut,
@@ -78,11 +85,26 @@ impl EphemeralShell {
             ownership,
             handle: None,
         };
-        if let Err(error) = shell.attach(attach).await {
-            shell.delete().await;
-            return Err(error);
+        let result = {
+            let attempt = shell.attach(attach);
+            tokio::pin!(attempt);
+            tokio::select! {
+                biased;
+                _ = wait_cancel(cancel) => Err(SessionError::Cancelled),
+                result = tokio::time::timeout_at(deadline, &mut attempt) => {
+                    result.unwrap_or(Err(SessionError::Timeout))
+                }
+            }
+        };
+        match result {
+            Ok(()) => Ok(shell),
+            Err(error) => {
+                // The DELETE keeps its own bounded deadline even when the
+                // operation deadline already expired or was cancelled.
+                shell.delete().await;
+                Err(error)
+            }
         }
-        Ok(shell)
     }
     async fn attach<F, Fut>(&mut self, attach: F) -> Result<(), SessionError>
     where
@@ -147,6 +169,16 @@ impl EphemeralShell {
     fn disarm(&mut self) {
         self.ownership.unmark(&self.name);
         self.host = None;
+    }
+}
+/// Pends until the caller's cancel channel reports a change; without a
+/// channel it never resolves, leaving the deadline arm as the only exit.
+async fn wait_cancel(cancel: Option<&mut watch::Receiver<u64>>) {
+    match cancel {
+        Some(receiver) => {
+            let _ = receiver.changed().await;
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 impl Drop for EphemeralShell {

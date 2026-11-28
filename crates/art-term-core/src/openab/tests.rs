@@ -707,7 +707,7 @@ async fn preview_explicit_create_conflict_disarms_cleanup_and_never_attaches() {
     assert!(request.starts_with("POST /admin/sessions HTTP/1.1"));
 }
 #[tokio::test]
-async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
+async fn preview_cancel_during_attach_awaits_bounded_delete_before_returning() {
     use super::{
         screenshot::{self, Mode},
         session::SessionError,
@@ -715,10 +715,7 @@ async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[derive(Default)]
-    struct Owned(
-        std::sync::Mutex<std::collections::HashSet<String>>,
-        tokio::sync::Notify,
-    );
+    struct Owned(std::sync::Mutex<std::collections::HashSet<String>>);
     impl ShellOwnership for Owned {
         fn mark(&self, name: &str) -> Result<(), SessionError> {
             self.0.lock().unwrap().insert(name.into());
@@ -726,7 +723,6 @@ async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
         }
         fn unmark(&self, name: &str) {
             self.0.lock().unwrap().remove(name);
-            self.1.notify_one();
         }
     }
     let identity = tls_identity("127.0.0.1", false);
@@ -742,58 +738,70 @@ async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = tls_snapshot(format!("https://{}/", listener.local_addr().unwrap()));
-    let server = tokio::spawn(async move {
-        let mut created = String::new();
-        for index in 0..2 {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = acceptor.accept(socket).await.unwrap();
-            let mut bytes = Vec::new();
-            let mut block = [0; 2048];
-            let (end, length) = loop {
-                let n = socket.read(&mut block).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&block[..n]);
-                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = std::str::from_utf8(&bytes[..end]).unwrap();
-                    let length = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    break (end + 4, length);
+    let delete_seen = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let server = {
+        let delete_seen = delete_seen.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            let mut created = String::new();
+            for index in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = acceptor.accept(socket).await.unwrap();
+                let mut bytes = Vec::new();
+                let mut block = [0; 2048];
+                let (end, length) = loop {
+                    let n = socket.read(&mut block).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&block[..n]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+                        let length = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (end + 4, length);
+                    }
+                };
+                while bytes.len() < end + length {
+                    let n = socket.read(&mut block).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&block[..n]);
                 }
-            };
-            while bytes.len() < end + length {
-                let n = socket.read(&mut block).await.unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&block[..n]);
+                let request = std::str::from_utf8(&bytes).unwrap();
+                let body = if index == 0 {
+                    assert!(request.starts_with("POST /admin/sessions HTTP/1.1"));
+                    let value: serde_json::Value = serde_json::from_slice(&bytes[end..]).unwrap();
+                    assert_eq!(value.as_object().unwrap().len(), 1);
+                    created = value["name"].as_str().unwrap().to_owned();
+                    assert!(created.starts_with("mcshot-"));
+                    serde_json::to_vec(&serde_json::json!({"session":created,"generation":1,"token":"a".repeat(64),"token_expires_in_secs":3600})).unwrap()
+                } else {
+                    assert!(
+                        request.starts_with(&format!("DELETE /admin/sessions/{created} HTTP/1.1"))
+                    );
+                    // Hold the DELETE response: the operation must stay
+                    // pending until this bounded cleanup lands.
+                    delete_seen.notify_one();
+                    release.notified().await;
+                    b"{}".to_vec()
+                };
+                socket
+                    .write_all(&tls_response(200, &body, ""))
+                    .await
+                    .unwrap();
+                let _ = socket.shutdown().await;
             }
-            let request = std::str::from_utf8(&bytes).unwrap();
-            let body = if index == 0 {
-                assert!(request.starts_with("POST /admin/sessions HTTP/1.1"));
-                let value: serde_json::Value = serde_json::from_slice(&bytes[end..]).unwrap();
-                assert_eq!(value.as_object().unwrap().len(), 1);
-                created = value["name"].as_str().unwrap().to_owned();
-                assert!(created.starts_with("mcshot-"));
-                serde_json::to_vec(&serde_json::json!({"session":created,"generation":1,"token":"a".repeat(64),"token_expires_in_secs":3600})).unwrap()
-            } else {
-                assert!(request.starts_with(&format!("DELETE /admin/sessions/{created} HTTP/1.1")));
-                b"{}".to_vec()
-            };
-            socket
-                .write_all(&tls_response(200, &body, ""))
-                .await
-                .unwrap();
-            let _ = socket.shutdown().await;
-        }
-    });
+        })
+    };
     let ownership = Arc::new(Owned::default());
     let (cancel, rx) = tokio::sync::watch::channel(0u64);
     let (entered, wait) = tokio::sync::oneshot::channel();
-    let operation = screenshot::run(
+    let mut operation = std::pin::pin!(screenshot::run(
         &api,
         host,
         Mode::Screenshot,
@@ -803,23 +811,151 @@ async fn preview_cancel_during_attach_deletes_only_created_owned_shell() {
             let _ = entered.send(());
             std::future::pending().await
         },
+    ));
+    // Drive the operation until cancellation lands and the bounded DELETE
+    // is in flight; the server holds its response, so `operation` cannot
+    // have returned yet.
+    tokio::select! {
+        result = &mut operation => panic!("operation finished early: {result:?}"),
+        _ = async {
+            wait.await.unwrap();
+            cancel.send_replace(1);
+            tokio::time::timeout(std::time::Duration::from_secs(10), delete_seen.notified())
+                .await
+                .expect("DELETE never arrived");
+        } => {}
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut operation)
+            .await
+            .is_err(),
+        "operation returned before the bounded DELETE completed"
     );
-    let cancel_operation = async {
-        wait.await.unwrap();
-        cancel.send_replace(1);
-    };
-    let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(operation, cancel_operation)
-    })
-    .await
-    .unwrap();
-    assert!(matches!(result, Err(SessionError::Cancelled)));
-    server.await.unwrap();
-    // Cancel during attach drops the open future; the bounded background
-    // DELETE still owns cleanup, so wait for the mark release.
-    tokio::time::timeout(std::time::Duration::from_secs(5), ownership.1.notified())
+    release.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut operation)
         .await
         .unwrap();
+    assert!(matches!(result, Err(SessionError::Cancelled)));
+    server.await.unwrap();
+    // The mark is released inside the awaited DELETE, before return.
+    assert!(ownership.0.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn ephemeral_open_pending_attach_times_out_then_awaits_bounded_delete() {
+    use super::{ephemeral::EphemeralShell, session::SessionError, ShellOwnership};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[derive(Default)]
+    struct Owned(std::sync::Mutex<std::collections::HashSet<String>>);
+    impl ShellOwnership for Owned {
+        fn mark(&self, name: &str) -> Result<(), SessionError> {
+            self.0.lock().unwrap().insert(name.into());
+            Ok(())
+        }
+        fn unmark(&self, name: &str) {
+            self.0.lock().unwrap().remove(name);
+        }
+    }
+    let identity = tls_identity("127.0.0.1", false);
+    let api = AdminClient::tls_fixture(&identity.ca_der);
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(identity.chain, identity.key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = tls_snapshot(format!("https://{}/", listener.local_addr().unwrap()));
+    let delete_seen = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let server = {
+        let delete_seen = delete_seen.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            let mut created = String::new();
+            for index in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = acceptor.accept(socket).await.unwrap();
+                let mut bytes = Vec::new();
+                let mut block = [0; 2048];
+                let (end, length) = loop {
+                    let n = socket.read(&mut block).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&block[..n]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+                        let length = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        break (end + 4, length);
+                    }
+                };
+                while bytes.len() < end + length {
+                    let n = socket.read(&mut block).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&block[..n]);
+                }
+                let request = std::str::from_utf8(&bytes).unwrap();
+                let body = if index == 0 {
+                    assert!(request.starts_with("POST /admin/sessions HTTP/1.1"));
+                    let value: serde_json::Value = serde_json::from_slice(&bytes[end..]).unwrap();
+                    created = value["name"].as_str().unwrap().to_owned();
+                    serde_json::to_vec(&serde_json::json!({"session":created,"generation":1,"token":"a".repeat(64),"token_expires_in_secs":3600})).unwrap()
+                } else {
+                    assert!(
+                        request.starts_with(&format!("DELETE /admin/sessions/{created} HTTP/1.1"))
+                    );
+                    delete_seen.notify_one();
+                    release.notified().await;
+                    b"{}".to_vec()
+                };
+                socket
+                    .write_all(&tls_response(200, &body, ""))
+                    .await
+                    .unwrap();
+                let _ = socket.shutdown().await;
+            }
+        })
+    };
+    let ownership = Arc::new(Owned::default());
+    // A pending attach hits the caller-supplied absolute deadline, then the
+    // bounded DELETE is awaited before `open` resolves. Drive `open` until
+    // the server sees the DELETE; its held response keeps `open` pending.
+    let mut open = std::pin::pin!(EphemeralShell::open(
+        &api,
+        host,
+        ownership.clone(),
+        |_, _, _, _| async { std::future::pending().await },
+        tokio::time::Instant::now() + std::time::Duration::from_millis(200),
+        None,
+    ));
+    tokio::select! {
+        result = &mut open => panic!("open finished before cleanup: {:?}", result.err()),
+        _ = async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), delete_seen.notified())
+                .await
+                .expect("DELETE never arrived");
+        } => {}
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut open)
+            .await
+            .is_err(),
+        "open resolved before the bounded DELETE completed"
+    );
+    release.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), &mut open)
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(SessionError::Timeout)));
+    server.await.unwrap();
     assert!(ownership.0.lock().unwrap().is_empty());
 }
 #[tokio::test]

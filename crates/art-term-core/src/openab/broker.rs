@@ -51,20 +51,57 @@ pub struct BrokerTarget {
 /// Validated aggregate broker reply: `ok == true`,
 /// `targets.len() == adapters`, every present target has positive
 /// `revision`/`generation`, and `urls` (omitted by older brokers) matches
-/// the target count when present.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// the target count when present. Serialization reproduces the broker
+/// reply shape — `ok`, `adapters`, `targets`, and `urls` only when the
+/// broker actually sent it — so fixture drivers can echo it verbatim.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrokerStatus {
     adapters: usize,
     targets: Vec<Option<BrokerTarget>>,
     urls: Option<Vec<Option<String>>>,
+}
+impl Serialize for BrokerStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            ok: bool,
+            adapters: usize,
+            targets: &'a [Option<BrokerTarget>],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            urls: Option<&'a [Option<String>]>,
+        }
+        Wire {
+            ok: true,
+            adapters: self.adapters,
+            targets: &self.targets,
+            urls: self.urls.as_deref(),
+        }
+        .serialize(serializer)
+    }
 }
 #[derive(Deserialize)]
 struct WireStatus {
     ok: bool,
     adapters: usize,
     targets: Vec<Option<BrokerTarget>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_urls")]
     urls: Option<Vec<Option<String>>>,
+}
+/// `urls` may be omitted by older brokers, but an explicit `null` is not a
+/// valid reply: it would silently skip the per-adapter source check that
+/// Phase 2 enforced on every reply carrying the field.
+fn deserialize_urls<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Option<String>>>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(serde::de::Error::custom(
+            "urls must be an array when present",
+        ));
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 impl BrokerStatus {
     /// Parse and boundary-validate one raw broker reply.
@@ -242,26 +279,61 @@ impl RestorePlan {
 }
 
 /// Encode one command into the exact JSON body `instance_bridge.py`
-/// `configure()` consumes. The configure token exists only inside this
-/// `Zeroizing` buffer and the base64 frame built from it.
-fn encode_wire(command: &BrokerCommand<'_>) -> Zeroizing<String> {
-    let body = match command {
-        BrokerCommand::Configure(snapshot) => serde_json::json!({
-            "op": "configure",
-            "id": snapshot.profile.id,
-            "revision": snapshot.profile.revision,
-            "name": snapshot.profile.name,
-            "url": snapshot.profile.mcp_url,
-            "token": snapshot.token.expose(),
-        }),
-        BrokerCommand::Current => serde_json::json!({"op": "current"}),
-        BrokerCommand::Verify { expected_targets } => serde_json::json!({
-            "op": "verify",
-            "expected_targets": expected_targets,
-        }),
-        BrokerCommand::Clear => serde_json::json!({"op": "clear"}),
-    };
-    Zeroizing::new(body.to_string())
+/// `configure()` consumes. Borrowed records serialize straight into a
+/// `Zeroizing` buffer: the Screen token never exists as an owned
+/// `serde_json::Value` copy outside zeroizing storage, and no intermediate
+/// `String` holds it either. Field order matches the previous `json!`
+/// output byte-for-byte.
+fn encode_wire(command: &BrokerCommand<'_>) -> Zeroizing<Vec<u8>> {
+    // Key order mirrors the previous `serde_json::json!` (BTreeMap-sorted)
+    // bodies so the wire bytes are unchanged.
+    #[derive(Serialize)]
+    struct Configure<'a> {
+        id: &'a str,
+        name: &'a str,
+        op: &'static str,
+        revision: u64,
+        token: &'a str,
+        url: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Verify<'a> {
+        expected_targets: &'a [BrokerTarget],
+        op: &'static str,
+    }
+    #[derive(Serialize)]
+    struct Named {
+        op: &'static str,
+    }
+    let mut wire = Zeroizing::new(Vec::new());
+    // Serializing these flat borrowed records into a Vec is infallible.
+    match command {
+        BrokerCommand::Configure(snapshot) => serde_json::to_writer(
+            &mut *wire,
+            &Configure {
+                id: &snapshot.profile.id,
+                name: &snapshot.profile.name,
+                op: "configure",
+                revision: snapshot.profile.revision,
+                token: snapshot.token.expose(),
+                url: &snapshot.profile.mcp_url,
+            },
+        )
+        .expect("broker wire serialization is infallible"),
+        BrokerCommand::Verify { expected_targets } => serde_json::to_writer(
+            &mut *wire,
+            &Verify {
+                expected_targets,
+                op: "verify",
+            },
+        )
+        .expect("broker wire serialization is infallible"),
+        BrokerCommand::Current => serde_json::to_writer(&mut *wire, &Named { op: "current" })
+            .expect("broker wire serialization is infallible"),
+        BrokerCommand::Clear => serde_json::to_writer(&mut *wire, &Named { op: "clear" })
+            .expect("broker wire serialization is infallible"),
+    }
+    wire
 }
 
 /// Run one broker command on a fresh App-owned Shell and return the
@@ -282,21 +354,20 @@ where
 {
     validate_binding(binding)?;
     let payload = encode_wire(&command);
-    let opened = EphemeralShell::open(api, host, ownership, attach);
-    tokio::pin!(opened);
-    let shell = tokio::select! {
-        _ = cancel.changed() => return Err(SessionError::Cancelled),
-        opened = tokio::time::timeout(OPERATION_DEADLINE, &mut opened) => {
-            opened.map_err(|_| SessionError::Timeout)??
-        }
-    };
+    // One absolute deadline covers create→attach→exchange; the exchange
+    // keeps its own shorter cap but can never outlive the operation
+    // deadline, and cleanup keeps a separate bounded budget.
+    let deadline = tokio::time::Instant::now() + OPERATION_DEADLINE;
+    let shell =
+        EphemeralShell::open(api, host, ownership, attach, deadline, Some(&mut cancel)).await?;
     let raw = {
         let handle = shell.handle().ok_or(SessionError::Internal)?;
-        let exchanging = exchange(handle, binding, &payload);
+        let exchanging = exchange(handle, binding, payload.as_slice());
         tokio::pin!(exchanging);
+        let exchange_deadline = deadline.min(tokio::time::Instant::now() + EXCHANGE_DEADLINE);
         tokio::select! {
             _ = cancel.changed() => Err(SessionError::Cancelled),
-            result = tokio::time::timeout(EXCHANGE_DEADLINE, &mut exchanging) => {
+            result = tokio::time::timeout_at(exchange_deadline, &mut exchanging) => {
                 result.map_err(|_| SessionError::Timeout).and_then(|result| result)
             }
         }
@@ -315,7 +386,7 @@ fn validate_binding(binding: &str) -> Result<(), SessionError> {
 async fn exchange(
     handle: &SessionHandle,
     binding: &str,
-    payload: &str,
+    payload: &[u8],
 ) -> Result<String, SessionError> {
     use base64::Engine;
     let nonce = new_nonce();
@@ -323,8 +394,7 @@ async fn exchange(
     handle.write(command.as_bytes())?;
     let ready = format!("ARTTERM_TOOLS_READY:{nonce}");
     let result = format!("ARTTERM_TOOLS_RESULT:{nonce}:");
-    let encoded =
-        Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(payload.as_bytes()));
+    let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(payload));
     if encoded.len() > PAYLOAD_LIMIT {
         return Err(SessionError::Capacity);
     }

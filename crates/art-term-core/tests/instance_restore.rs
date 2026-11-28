@@ -178,6 +178,7 @@ fn unknown_ambiguous_mismatched_and_malformed_assignments_are_rejected() {
         ("adapters", json!(0)),
         ("targets", json!([null, valid["targets"][0]])),
         ("urls", json!([])),
+        ("urls", json!(null)),
         ("urls", json!([3])),
         (
             "targets",
@@ -214,5 +215,25 @@ fn unknown_ambiguous_mismatched_and_malformed_assignments_are_rejected() {
             &[local]
         ),
         Err(RestoreError::Unverifiable)
+    );
+}
+#[test]
+fn serialized_status_preserves_modern_and_legacy_reply_shape() {
+    let local = profile("local", 3, "https://fixture.example.invalid/mcp");
+    // A modern reply keeps `ok` and its `urls` array.
+    let modern = parsed(&status(&local, Some(&local.mcp_url)));
+    let value = serde_json::to_value(modern).unwrap();
+    assert_eq!(value["ok"], json!(true));
+    assert_eq!(value["adapters"], json!(1));
+    assert!(value["urls"].is_array());
+    // A legacy reply that omitted `urls` re-serializes without the key
+    // instead of emitting `urls: null`.
+    let mut legacy = status(&local, Some(&local.mcp_url));
+    legacy.as_object_mut().unwrap().remove("urls");
+    let value = serde_json::to_value(parsed(&legacy)).unwrap();
+    assert_eq!(value["ok"], json!(true));
+    assert!(
+        value.get("urls").is_none(),
+        "legacy reply gained urls: {value}"
     );
 }

@@ -26,8 +26,8 @@ use tokio::sync::watch;
 const LAUNCHER: &str = "python3 \"$HOME/.local/share/art-term/openab-pty/preview.py\"";
 /// Total PTY output bound for one operation (contract: ≤ 16 MiB).
 const STREAM_LIMIT: usize = 16 * 1024 * 1024;
-/// One bounded deadline for each phase of the create→attach→collect
-/// operation.
+/// One absolute deadline covering the whole create→attach→collect
+/// operation; cleanup keeps a separate bounded budget.
 const OPERATION_DEADLINE: Duration = Duration::from_secs(60);
 
 fn launcher_command(action: &str, nonce: &str) -> String {
@@ -77,21 +77,18 @@ where
     F: FnOnce(SessionBinding, Secret, u64, u64) -> Fut,
     Fut: std::future::Future<Output = Result<SessionHandle, SessionError>>,
 {
-    let opened = EphemeralShell::open(api, host, ownership, attach);
-    tokio::pin!(opened);
-    let shell = tokio::select! { biased;
-        _ = cancel.changed() => return Err(SessionError::Cancelled),
-        opened = tokio::time::timeout(OPERATION_DEADLINE, &mut opened) => {
-            opened.map_err(|_| SessionError::Timeout)??
-        }
-    };
+    // One absolute deadline covers create→attach→collect; cleanup keeps
+    // its own bounded budget inside `EphemeralShell`/`close`.
+    let deadline = tokio::time::Instant::now() + OPERATION_DEADLINE;
+    let shell =
+        EphemeralShell::open(api, host, ownership, attach, deadline, Some(&mut cancel)).await?;
     let collected = {
         let handle = shell.handle().ok_or(SessionError::Internal)?;
         let collecting = collect(handle, mode);
         tokio::pin!(collecting);
         tokio::select! { biased;
             _ = cancel.changed() => Err(SessionError::Cancelled),
-            result = tokio::time::timeout(OPERATION_DEADLINE, &mut collecting) => {
+            result = tokio::time::timeout_at(deadline, &mut collecting) => {
                 result.unwrap_or(Err(SessionError::Timeout))
             }
         }

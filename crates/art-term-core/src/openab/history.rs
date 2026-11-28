@@ -192,7 +192,10 @@ impl HistoryChannel {
         if !hex(key, 24) {
             return Err(SessionError::Protocol);
         }
-        let shell = EphemeralShell::open(api, host, ownership, attach).await?;
+        // One absolute deadline covers create→attach→ready exchange;
+        // cleanup keeps its own bounded budget inside `EphemeralShell`.
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        let shell = EphemeralShell::open(api, host, ownership, attach, deadline, None).await?;
         let mut channel = Self {
             shell,
             nonce: uuid::Uuid::new_v4().simple().to_string(),
@@ -207,7 +210,7 @@ impl HistoryChannel {
             native_held: false,
             native_known: true,
         };
-        let result = tokio::time::timeout(DEADLINE, async {
+        let result = tokio::time::timeout_at(deadline, async {
             channel
                 .shell
                 .handle()
