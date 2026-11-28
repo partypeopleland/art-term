@@ -702,7 +702,7 @@ impl Backend {
                 id: p.id,
                 expected_revision: p.revision,
             }));
-            let payload = store.export_snapshot(&selected, true, None)?;
+            let payload = store.export_snapshot(&selected, true)?;
             let bytes = Zeroizing::new(transfer::encode(payload, Some(password))?);
             let parent = path
                 .parent()

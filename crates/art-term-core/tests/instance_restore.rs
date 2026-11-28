@@ -55,7 +55,6 @@ fn actual_export_import_restores_both_directions_without_adopting_foreign_identi
                 expected_revision: original.revision,
             }],
             true,
-            None,
         )
         .unwrap();
     let preview = destination.preview_import(payload).unwrap();
