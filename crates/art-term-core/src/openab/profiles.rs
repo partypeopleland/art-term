@@ -309,7 +309,13 @@ pub struct HostStore {
     path: PathBuf,
     cipher: Arc<dyn CredentialCipher>,
     state: Mutex<StoreState>,
+    /// Test-only one-shot fault injected into the next `persist_bytes`
+    /// call; consumed on use so later saves persist normally.
+    #[cfg(test)]
+    persist_fault: Mutex<Option<PersistFault>>,
 }
+#[cfg(test)]
+type PersistFault = Box<dyn FnOnce() -> Result<(), ApiError> + Send>;
 impl HostStore {
     pub fn development_mode(&self) -> Result<bool, ApiError> {
         let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
@@ -363,6 +369,8 @@ impl HostStore {
                 development_mode: decoded.development_mode,
                 fingerprint: fingerprint(bytes.as_deref()),
             }),
+            #[cfg(test)]
+            persist_fault: Mutex::new(None),
         })
     }
     /// `state` is the caller-held snapshot: IO/permission failures surface
@@ -543,7 +551,17 @@ impl HostStore {
             created_backup = self.backup_before_desktops(&guard.fingerprint)?;
         }
         if let Err(error) = self.persist_bytes(&bytes, guard) {
-            if created_backup {
+            // Roll back only a snapshot THIS attempt created, and only
+            // while the catalog on disk is still the pre-migration bytes
+            // it captured: a fingerprint change means another instance
+            // may have committed the migration and still needs the
+            // backup, so it must be kept.
+            if created_backup
+                && matches!(error, ApiError::Storage)
+                && read_source(&self.path)
+                    .map(|current| fingerprint(current.as_deref()) == guard.fingerprint)
+                    .unwrap_or(false)
+            {
                 let _ = fs::remove_file(self.path.with_file_name("connections.pre-desktops.toml"));
             }
             return Err(error);
@@ -553,9 +571,24 @@ impl HostStore {
         *guard = next;
         Ok(())
     }
+    /// Arms a one-shot fault for the next `persist_bytes` call. The
+    /// closure runs inside the persist attempt — it may itself mutate
+    /// the catalog through another `HostStore` instance — and its
+    /// `Err` becomes the persist result.
+    #[cfg(test)]
+    pub(crate) fn arm_persist_fault(
+        &self,
+        fault: impl FnOnce() -> Result<(), ApiError> + Send + 'static,
+    ) {
+        *self.persist_fault.lock().unwrap() = Some(Box::new(fault));
+    }
     /// OS-level failures (permissions, missing directory, replace errors)
     /// are `Storage`; only an external fingerprint change is `StateChanged`.
     fn persist_bytes(&self, bytes: &[u8], state: &StoreState) -> Result<(), ApiError> {
+        #[cfg(test)]
+        if let Some(fault) = self.persist_fault.lock().unwrap().take() {
+            fault()?;
+        }
         if bytes.len() as u64 > MAX_FILE {
             return Err(ApiError::Capacity);
         }

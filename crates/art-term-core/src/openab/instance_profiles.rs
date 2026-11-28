@@ -222,25 +222,18 @@ impl HostStore {
             return Err(ApiError::StateChanged);
         }
         let backup = self.path.with_file_name("connections.pre-desktops.toml");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&backup) {
-            Ok(mut file) => {
-                let written = file
-                    .write_all(&bytes)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|_| ApiError::Storage);
-                if written.is_err() {
-                    // Never leave a partial snapshot behind.
-                    drop(file);
-                    let _ = fs::remove_file(&backup);
-                }
-                written.map(|()| true)
+        let parent = self.path.parent().ok_or(ApiError::Storage)?;
+        // Stage the snapshot in a sibling temp file, then publish it with
+        // an atomic no-clobber hard link: a crash can never leave a
+        // partial backup that a later migration would mistake for the
+        // real pre-desktop catalog.
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
+        temp.write_all(&bytes).map_err(|_| ApiError::Storage)?;
+        temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
+        match fs::hard_link(temp.path(), &backup) {
+            Ok(()) => {
+                drop(temp);
+                Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let metadata = fs::symlink_metadata(backup).map_err(|_| ApiError::Storage)?;

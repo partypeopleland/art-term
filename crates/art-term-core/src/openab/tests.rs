@@ -2431,119 +2431,88 @@ fn symlinked_catalog_path_reports_storage_not_state_changed() {
     ));
 }
 
-/// Minimal Linux rlimit FFI for the migration-rollback test: cap
-/// RLIMIT_FSIZE so the catalog temp-file write fails with EFBIG while
-/// the smaller backup still fits, and ignore SIGXFSZ so the process
-/// survives the oversized write.
-#[cfg(target_os = "linux")]
-mod rlimit {
-    pub const RLIMIT_FSIZE: i32 = 1;
-    pub const SIGXFSZ: i32 = 31;
-    pub const SIG_IGN: usize = 1;
-    #[repr(C)]
-    pub struct Rlimit {
-        pub rlim_cur: u64,
-        pub rlim_max: u64,
-    }
-    extern "C" {
-        pub fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
-        pub fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
-        pub fn signal(signum: i32, handler: usize) -> usize;
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct FileSizeLimit {
-    old: rlimit::Rlimit,
-    handler: usize,
-}
-#[cfg(target_os = "linux")]
-impl FileSizeLimit {
-    fn new(max_file_size: u64) -> Self {
-        let mut old = rlimit::Rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let handler;
-        unsafe {
-            assert_eq!(rlimit::getrlimit(rlimit::RLIMIT_FSIZE, &mut old), 0);
-            handler = rlimit::signal(rlimit::SIGXFSZ, rlimit::SIG_IGN);
-            let limited = rlimit::Rlimit {
-                rlim_cur: max_file_size,
-                rlim_max: old.rlim_max,
-            };
-            assert_eq!(
-                rlimit::setrlimit(rlimit::RLIMIT_FSIZE, &limited),
-                0,
-                "setrlimit(RLIMIT_FSIZE)"
-            );
-        }
-        Self { old, handler }
-    }
-}
-#[cfg(target_os = "linux")]
-impl Drop for FileSizeLimit {
-    fn drop(&mut self) {
-        unsafe {
-            rlimit::setrlimit(rlimit::RLIMIT_FSIZE, &self.old);
-            rlimit::signal(rlimit::SIGXFSZ, self.handler);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 #[test]
 fn failed_migration_persist_rolls_back_the_desktop_backup() {
-    use super::profiles::{ImportAction, ImportSelection};
-    use super::transfer::{Payload, ScreenEntry};
-    let payload = |count: usize| Payload {
-        entries: Vec::new(),
-        desktops: (0..count)
-            .map(|i| ScreenEntry {
-                name: format!("S{i}"),
-                mcp_url: format!("https://screen-{i}.test/mcp"),
-                token: Some(secret()),
-            })
-            .collect(),
-    };
-    let choices = |preview: &super::profiles::ImportPreview| {
-        preview
-            .entries
-            .iter()
-            .map(|e| ImportSelection {
-                key: e.key.clone(),
-                action: ImportAction::Add,
-                credential: None,
-            })
-            .collect::<Vec<_>>()
-    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
-    let store = HostStore::load(path.clone(), Arc::new(OversizeCipher)).unwrap();
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
         .add("Host".into(), "https://host.test".into(), secret())
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     let backup = dir.path().join("connections.pre-desktops.toml");
-    // Ten oversize desktops push the candidate catalog past 256 KiB while
-    // the pre-desktop backup stays well under it.
-    let preview = store.preview_import(payload(10)).unwrap();
-    let selections = choices(&preview);
-    let _limit = FileSizeLimit::new(256 * 1024);
-    let result = store.apply_import(preview, selections);
-    drop(_limit);
-    assert!(matches!(result, Err(ApiError::Storage)));
-    // The failed persist must not leave the one-time backup behind, and
-    // the catalog stays byte-identical.
+    // One-shot persist fault: the catalog write fails AFTER the backup
+    // was staged, so save() must roll the snapshot back.
+    store.arm_persist_fault(|| -> Result<(), ApiError> { Err(ApiError::Storage) });
+    assert!(matches!(
+        store.save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret())
+        ),
+        Err(ApiError::Storage)
+    ));
     assert!(!backup.exists());
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    // Retrying without the limit migrates normally and the backup holds
-    // the ORIGINAL pre-desktop bytes.
-    let preview = store.preview_import(payload(10)).unwrap();
-    let selections = choices(&preview);
-    store.apply_import(preview, selections).unwrap();
+    assert!(store.desktops().unwrap().is_empty());
+    // Retrying without the fault migrates normally and publishes the
+    // backup with the ORIGINAL pre-desktop bytes.
+    store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
     assert_eq!(std::fs::read(&backup).unwrap(), before);
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("schema_version = 6"));
+}
+
+#[test]
+fn backup_survives_when_another_instance_commits_the_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let a = Arc::new(HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap());
+    a.add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let backup = dir.path().join("connections.pre-desktops.toml");
+    let b = Arc::new(HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap());
+    let committed = b.clone();
+    // A's persist fails with an OS error, but only after instance B has
+    // committed the schema-6 migration inside the fault — the rollback
+    // must see the fingerprint drift and keep the backup.
+    a.arm_persist_fault(move || {
+        committed.save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )?;
+        Err(ApiError::Storage)
+    });
+    let result = a.save_desktop(
+        None,
+        None,
+        "Other".into(),
+        "https://other.test/mcp".into(),
+        Some(secret()),
+    );
+    assert!(matches!(result, Err(ApiError::Storage)));
+    // B's migration stands with exactly its own desktop; A's write never
+    // landed, and the pre-desktop snapshot is preserved for it.
+    assert!(backup.exists());
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+    let document: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(document["schema_version"].as_integer(), Some(6));
+    let desktops = document["desktops"].as_array().unwrap();
+    assert_eq!(desktops.len(), 1);
+    assert_eq!(desktops[0]["name"].as_str(), Some("Screen"));
 }
