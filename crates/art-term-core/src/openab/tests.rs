@@ -1682,6 +1682,19 @@ fn single_toml_external_changes_refuse_stale_operations() {
                 None,
             )
             .unwrap();
+        // A REAL desktop id: `desktop()` must fail via ensure_source,
+        // not via the unknown-id lookup — otherwise this assertion
+        // would pass even with the fingerprint check removed.
+        let screen = store
+            .save_desktop(
+                None,
+                None,
+                "Screen".into(),
+                "https://screen.test/mcp".into(),
+                Some(secret()),
+            )
+            .unwrap();
+        assert!(store.desktop(&screen.id).is_ok());
         match replacement {
             Some(text) => std::fs::write(&path, text).unwrap(),
             None => std::fs::remove_file(&path).unwrap(),
@@ -1697,7 +1710,7 @@ fn single_toml_external_changes_refuse_stale_operations() {
             Err(ApiError::StateChanged)
         ));
         assert!(matches!(
-            store.desktop("3f6b1c2e-8a4d-4e5f-9b7c-0d1e2f3a4b5c"),
+            store.desktop(&screen.id),
             Err(ApiError::StateChanged)
         ));
         assert!(matches!(
@@ -1799,14 +1812,19 @@ fn lock_dir_permissions_are_tightened_and_link_squatting_fails() {
         Err(ApiError::Storage)
     ));
     // A hardlinked `lock` sidecar (nlink != 1) is rejected so chmod can
-    // never reach an inode shared under another name.
+    // never reach an inode shared under another name. The mode is set
+    // loose EXPLICITLY: if chmod ran before the nlink check, the save
+    // would still fail with Storage yet silently tighten the shared
+    // inode — the alias assertion below proves it did not.
     std::fs::remove_file(&lock).unwrap();
     std::fs::write(&lock, b"").unwrap();
     std::fs::hard_link(&lock, dir.path().join("lock-alias")).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(
         store.add("Third".into(), "https://third.test".into(), secret(), None),
         Err(ApiError::Storage)
     ));
+    assert_eq!(mode(&dir.path().join("lock-alias")), 0o644);
 }
 
 #[test]

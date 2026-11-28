@@ -6,8 +6,8 @@
 //!
 //! - `secret` — platform `CredentialCipher` contract and the `Secret`
 //!   newtype. Leaf.
-//! - `model` — pure domain types and canonical validation rules; no IO,
-//!   no async, no other core module. Leaf.
+//! - `model` — pure domain types and canonical validation rules; sits on
+//!   `secret` (snapshots carry `Secret`), with no IO and no async.
 //! - `image` — bounded PNG/JPEG validation shared by every preview path.
 //!   Leaf.
 //! - `release` — standalone GitHub release/update client. Leaf.
@@ -18,8 +18,10 @@
 //!   import/export codec; `legacy_connections` stays a private migration
 //!   parser. Sits on the leaf modules; never on `instance_mcp`.
 //!
-//! Disk and wire formats keep their own strict private DTOs — `model`
-//! types never cross a storage or protocol boundary by `serde(flatten)`.
+//! Storage keeps strict private DTOs; wire/admin DTOs such as
+//! `openab::api::SessionList` are `pub` but owned by their own module —
+//! `model` types never cross a storage or protocol boundary by
+//! `serde(flatten)`.
 pub mod image;
 pub mod instance_mcp;
 pub(crate) mod legacy_connections;
