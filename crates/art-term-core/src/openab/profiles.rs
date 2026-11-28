@@ -280,21 +280,51 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
     source.map(|bytes| Sha256::digest(bytes).to_vec())
 }
-/// One-time pre-desktop snapshot path derived from the catalog file
-/// name: `connections.toml` -> `connections.pre-desktops.toml`,
-/// `custom.toml` -> `custom.pre-desktops.toml`, extensionless `foo` ->
-/// `foo.pre-desktops`, `foo.` -> `foo.pre-desktops.` (the empty
-/// extension keeps its separator so the two never collide). Built from
-/// raw `OsStr` parts — never `to_string_lossy` — so non-UTF-8 names
-/// that differ only in replaced bytes cannot collide on one backup.
-pub(super) fn backup_path(path: &Path) -> PathBuf {
+/// Derived sidecar path for `path` with `marker` inserted before the
+/// final extension, built from raw `OsStr` parts — never
+/// `to_string_lossy` — so non-UTF-8 names that differ only in replaced
+/// bytes cannot collide. Because the extension never contains a dot and
+/// the two markers differ, a backup name can never equal a lock name
+/// for any pair of catalogs.
+///
+/// NAME_MAX fallback: when stem + marker + extension would exceed 255
+/// bytes, the name becomes `<marker>-<16 hex of SHA-256(file_name)>.toml`
+/// — bounded, unique per catalog name, and still marker-distinct.
+fn derived_name(path: &Path, marker: &str) -> PathBuf {
+    const MAX_NAME: usize = 255;
     let mut name = path.file_stem().unwrap_or_default().to_os_string();
-    name.push(".pre-desktops");
+    name.push(".");
+    name.push(marker);
     if let Some(ext) = path.extension() {
         name.push(".");
         name.push(ext);
     }
-    path.with_file_name(name)
+    if name.len() <= MAX_NAME {
+        return path.with_file_name(name);
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.file_name().unwrap_or_default().as_encoded_bytes());
+    let hash = digest[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    path.with_file_name(format!("{marker}-{hash}.toml"))
+}
+/// One-time pre-desktop snapshot path: `connections.toml` ->
+/// `connections.pre-desktops.toml`, `custom.toml` ->
+/// `custom.pre-desktops.toml`, extensionless `foo` ->
+/// `foo.pre-desktops`, `foo.` -> `foo.pre-desktops.` (the empty
+/// extension keeps its separator so the two never collide).
+pub(super) fn backup_path(path: &Path) -> PathBuf {
+    derived_name(path, "pre-desktops")
+}
+/// Writer-lock sidecar path, same derivation with a different marker:
+/// `connections.toml` -> `connections.writer-lock.toml`. The distinct
+/// marker makes lock/backup namespace collisions structurally
+/// impossible (previously `<name>.lock` could equal another catalog's
+/// `.pre-desktops` backup).
+fn lock_sidecar_path(path: &Path) -> PathBuf {
+    derived_name(path, "writer-lock")
 }
 
 /// Open the writer-lock sidecar without following a final-component
@@ -693,15 +723,13 @@ impl HostStore {
         Ok(())
     }
     /// Advisory writer lock for this catalog path: an empty lock file
-    /// named `<catalog>.lock`, locked for the whole
-    /// backup→persist→rollback critical section in `save`. Contents are
-    /// never written — no secrets. A pre-existing entry must be a
-    /// regular file opened without following symlinks; loose
-    /// permissions are tightened in place.
+    /// derived like the backup but with the `writer-lock` marker,
+    /// locked for the whole backup→persist→rollback critical section
+    /// in `save`. Contents are never written — no secrets. A
+    /// pre-existing entry must be a regular file opened without
+    /// following symlinks; loose permissions are tightened in place.
     fn writer_lock(&self) -> Result<std::fs::File, ApiError> {
-        let mut name = self.path.as_os_str().to_os_string();
-        name.push(".lock");
-        let path = PathBuf::from(name);
+        let path = lock_sidecar_path(&self.path);
         let file = open_lock_sidecar(&path)?;
         // Blocking acquire: catalog saves are rare and short, so waiting
         // on another writer is correct; only real IO failures are

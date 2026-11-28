@@ -2653,9 +2653,9 @@ fn custom_catalog_name_gets_its_own_backup_and_lock() {
     // The snapshot and lock sidecar derive from the catalog file name,
     // so a custom catalog never shares `connections.*` artifacts.
     assert!(dir.path().join("custom.pre-desktops.toml").exists());
-    assert!(dir.path().join("custom.toml.lock").exists());
+    assert!(dir.path().join("custom.writer-lock.toml").exists());
     assert!(!dir.path().join("connections.pre-desktops.toml").exists());
-    assert!(!dir.path().join("connections.toml.lock").exists());
+    assert!(!dir.path().join("connections.writer-lock.toml").exists());
 }
 
 #[test]
@@ -2770,7 +2770,7 @@ fn writer_lock_serializes_concurrent_saves() {
     store
         .add("Host".into(), "https://host.test".into(), secret())
         .unwrap();
-    let lock_path = dir.path().join("connections.toml.lock");
+    let lock_path = dir.path().join("connections.writer-lock.toml");
     assert!(lock_path.exists());
     // Hold the advisory lock on a raw fd; any save on this catalog must
     // wait for it because `save` holds the lock through persist.
@@ -2822,7 +2822,7 @@ fn writer_lock_is_held_while_persist_runs() {
     // writer lock, so an independent fd on the sidecar must fail
     // try_lock there. try_lock never blocks, so this cannot deadlock
     // even though the fault also runs under the state mutex.
-    let lock_path = dir.path().join("connections.toml.lock");
+    let lock_path = dir.path().join("connections.writer-lock.toml");
     let fault_path = lock_path.clone();
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     store.arm_persist_fault(move || {
@@ -2831,9 +2831,12 @@ fn writer_lock_is_held_while_persist_runs() {
             .write(true)
             .open(&fault_path)
             .unwrap();
-        // Ok(()) = acquired (lock NOT held — bug); Err(WouldBlock) =
-        // held by save() as required.
-        let _ = tx.send(sidecar.try_lock().is_ok());
+        // WouldBlock = held by save() as required; acquiring the lock
+        // here (Ok) or any other error is a failure.
+        let _ = tx.send(matches!(
+            sidecar.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         Ok(())
     });
     store
@@ -2845,6 +2848,99 @@ fn writer_lock_is_held_while_persist_runs() {
             Some(secret()),
         )
         .unwrap();
-    assert!(!rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
     assert!(lock_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_and_backup_namespaces_never_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    // Under the old `<name>.lock` scheme, the lock of catalog
+    // `team.pre-desktops` was `team.pre-desktops.lock` — the same path
+    // as the backup of catalog `team.lock`. With marker-derived names
+    // all four artifacts are distinct.
+    for (name, url) in [
+        ("team.lock", "https://lock.test"),
+        ("team.pre-desktops", "https://pre.test"),
+    ] {
+        let store = HostStore::load(dir.path().join(name), Arc::new(FixtureCipher)).unwrap();
+        store.add("Host".into(), url.into(), secret()).unwrap();
+        store
+            .save_desktop(
+                None,
+                None,
+                "Screen".into(),
+                "https://screen.test/mcp".into(),
+                Some(secret()),
+            )
+            .unwrap();
+    }
+    // Backups hold each catalog's own pre-desktop bytes.
+    let backup_a = std::fs::read(dir.path().join("team.pre-desktops.lock")).unwrap();
+    let backup_b = std::fs::read(dir.path().join("team.pre-desktops.pre-desktops")).unwrap();
+    assert!(String::from_utf8(backup_a.clone())
+        .unwrap()
+        .contains("https://lock.test"));
+    assert!(String::from_utf8(backup_b.clone())
+        .unwrap()
+        .contains("https://pre.test"));
+    assert_ne!(backup_a, backup_b);
+    // Lock sidecars are distinct files and never masquerade as backups.
+    for lock in ["team.writer-lock.lock", "team.writer-lock.pre-desktops"] {
+        let meta = std::fs::metadata(dir.path().join(lock)).unwrap();
+        assert!(meta.is_file() && meta.len() == 0);
+    }
+    // Nothing may remain at the old colliding path with backup content.
+    assert!(!dir.path().join("team.pre-desktops.lock").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn long_catalog_names_use_bounded_derived_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    // ~240-byte stem: stem + ".pre-desktops.toml" exceeds NAME_MAX(255),
+    // so both sidecars must fall back to the hashed bounded name while
+    // the catalog itself (244 bytes) still persists normally.
+    let name = format!("{}.toml", "a".repeat(240));
+    let path = dir.path().join(&name);
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    // Bounded hashed names: <marker>-<16 hex>.toml, all <= 255 bytes.
+    let mut backups = Vec::new();
+    let mut locks = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy().into_owned();
+        if name.starts_with("pre-desktops-") {
+            backups.push(name);
+        } else if name.starts_with("writer-lock-") {
+            locks.push(name);
+        }
+    }
+    assert_eq!(backups.len(), 1);
+    assert_eq!(locks.len(), 1);
+    assert!(backups[0].len() <= 255 && locks[0].len() <= 255);
+    assert_ne!(backups[0], locks[0]);
+    // The backup holds the real pre-desktop catalog bytes.
+    let backup = std::fs::read(dir.path().join(&backups[0])).unwrap();
+    assert!(String::from_utf8(backup)
+        .unwrap()
+        .contains("https://host.test"));
+    // Host-only saves keep working too (lock derivation also bounded).
+    store
+        .add("Second".into(), "https://second.test".into(), secret())
+        .unwrap();
 }
