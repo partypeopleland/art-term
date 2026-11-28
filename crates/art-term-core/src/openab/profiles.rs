@@ -531,6 +531,10 @@ impl HostStore {
     }
     /// Validate + serialize + atomically replace, then swap the snapshot.
     /// `guard` is the locked current state; `candidate` the full next one.
+    /// The backup→persist→rollback sequence runs under a per-path
+    /// advisory writer lock so cooperating `HostStore` instances — in
+    /// this process or any other — cannot interleave a commit between
+    /// our backup snapshot and our rollback decision.
     fn save(&self, guard: &mut StoreState, candidate: StoreState) -> Result<(), ApiError> {
         check_path(&self.path)?;
         self.ensure_source(guard)?;
@@ -540,6 +544,10 @@ impl HostStore {
         if bytes.len() as u64 > MAX_FILE {
             return Err(ApiError::Capacity);
         }
+        // Cross-process writer coordination: held until `save` returns,
+        // covering backup creation, the catalog persist and any
+        // rollback. Callers must never hold it across store calls.
+        let _writer_lock = self.writer_lock()?;
         // The one-time pre-desktop migration snapshot is written only
         // after the candidate fully validated, serialized and passed the
         // size check. persist_bytes still re-checks the path and
@@ -571,10 +579,35 @@ impl HostStore {
         *guard = next;
         Ok(())
     }
+    /// Advisory writer lock for this catalog path: an empty lock file
+    /// next to the catalog, locked for the whole backup→persist→rollback
+    /// critical section in `save`. Contents are never written — no
+    /// secrets — and it is created with owner-only permissions.
+    fn writer_lock(&self) -> Result<std::fs::File, ApiError> {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".lock");
+        let path = PathBuf::from(name);
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|_| ApiError::Storage)?;
+        // Blocking acquire: catalog saves are rare and short, so waiting
+        // on another writer is correct; only real IO failures are
+        // Storage errors.
+        file.lock().map_err(|_| ApiError::Storage)?;
+        Ok(file)
+    }
     /// Arms a one-shot fault for the next `persist_bytes` call. The
-    /// closure runs inside the persist attempt — it may itself mutate
-    /// the catalog through another `HostStore` instance — and its
-    /// `Err` becomes the persist result.
+    /// closure runs inside the persist attempt while the caller still
+    /// holds the store state lock AND the writer lock — it must not
+    /// call back into THIS store, and must not run `save` on another
+    /// `HostStore` for the SAME catalog path (it would block on the
+    /// writer lock forever). Simulate external writers with plain file
+    /// writes instead.
     #[cfg(test)]
     pub(crate) fn arm_persist_fault(
         &self,
@@ -585,8 +618,12 @@ impl HostStore {
     /// OS-level failures (permissions, missing directory, replace errors)
     /// are `Storage`; only an external fingerprint change is `StateChanged`.
     fn persist_bytes(&self, bytes: &[u8], state: &StoreState) -> Result<(), ApiError> {
+        // Take the callback into a local first so the fault mutex is
+        // released before the closure runs.
         #[cfg(test)]
-        if let Some(fault) = self.persist_fault.lock().unwrap().take() {
+        let fault = self.persist_fault.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(fault) = fault {
             fault()?;
         }
         if bytes.len() as u64 > MAX_FILE {

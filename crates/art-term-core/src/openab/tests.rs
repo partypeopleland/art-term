@@ -2475,44 +2475,113 @@ fn failed_migration_persist_rolls_back_the_desktop_backup() {
 }
 
 #[test]
-fn backup_survives_when_another_instance_commits_the_migration() {
+fn backup_survives_when_persist_fails_state_changed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
-    let a = Arc::new(HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap());
-    a.add("Host".into(), "https://host.test".into(), secret())
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     let backup = dir.path().join("connections.pre-desktops.toml");
-    let b = Arc::new(HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap());
-    let committed = b.clone();
-    // A's persist fails with an OS error, but only after instance B has
-    // committed the schema-6 migration inside the fault — the rollback
-    // must see the fingerprint drift and keep the backup.
-    a.arm_persist_fault(move || {
-        committed.save_desktop(
+    // Simulate a non-cooperating writer landing between the backup
+    // snapshot and the catalog persist: the fingerprint check inside
+    // persist_bytes then fails with StateChanged, which must NOT roll
+    // back the backup — the drift may be another instance's migration.
+    let drifted = [before.as_slice(), b"\n# external edit\n"].concat();
+    let fault_path = path.clone();
+    let fault_bytes = drifted.clone();
+    store.arm_persist_fault(move || {
+        std::fs::write(&fault_path, &fault_bytes).unwrap();
+        Ok(())
+    });
+    let result = store.save_desktop(
+        None,
+        None,
+        "Screen".into(),
+        "https://screen.test/mcp".into(),
+        Some(secret()),
+    );
+    assert!(matches!(result, Err(ApiError::StateChanged)));
+    assert!(backup.exists());
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+    assert_eq!(std::fs::read(&path).unwrap(), drifted);
+}
+
+#[test]
+fn stale_instance_cannot_touch_the_migration_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let stale = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    stale
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let backup = dir.path().join("connections.pre-desktops.toml");
+    // A second instance loaded from the same pre-migration bytes commits
+    // the schema-6 migration first; the stale instance must fail before
+    // touching the backup the committed migration relies on.
+    let fresh = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    fresh
+        .save_desktop(
             None,
             None,
             "Screen".into(),
             "https://screen.test/mcp".into(),
             Some(secret()),
-        )?;
-        Err(ApiError::Storage)
-    });
-    let result = a.save_desktop(
-        None,
-        None,
-        "Other".into(),
-        "https://other.test/mcp".into(),
-        Some(secret()),
-    );
-    assert!(matches!(result, Err(ApiError::Storage)));
-    // B's migration stands with exactly its own desktop; A's write never
-    // landed, and the pre-desktop snapshot is preserved for it.
-    assert!(backup.exists());
+        )
+        .unwrap();
+    assert!(matches!(
+        stale.save_desktop(
+            None,
+            None,
+            "Other".into(),
+            "https://other.test/mcp".into(),
+            Some(secret()),
+        ),
+        Err(ApiError::StateChanged)
+    ));
     assert_eq!(std::fs::read(&backup).unwrap(), before);
     let document: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(document["schema_version"].as_integer(), Some(6));
-    let desktops = document["desktops"].as_array().unwrap();
-    assert_eq!(desktops.len(), 1);
-    assert_eq!(desktops[0]["name"].as_str(), Some("Screen"));
+    assert_eq!(document["desktops"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn migration_republishes_a_stale_pre_desktop_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    let backup = dir.path().join("connections.pre-desktops.toml");
+    // A leftover snapshot from an interrupted earlier attempt holds
+    // bytes that no longer match the catalog.
+    std::fs::write(&backup, "connections = []\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // The catalog is still schema-5 but was edited since the snapshot.
+    store
+        .add("Second".into(), "https://second.test".into(), secret())
+        .unwrap();
+    let pre_migration = std::fs::read(&path).unwrap();
+    store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    // The migration republishes the backup with the EXACT bytes that
+    // preceded it, not the stale leftover.
+    assert_eq!(std::fs::read(&backup).unwrap(), pre_migration);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("schema_version = 6"));
 }

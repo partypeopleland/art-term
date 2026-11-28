@@ -222,36 +222,71 @@ impl HostStore {
             return Err(ApiError::StateChanged);
         }
         let backup = self.path.with_file_name("connections.pre-desktops.toml");
-        let parent = self.path.parent().ok_or(ApiError::Storage)?;
-        // Stage the snapshot in a sibling temp file, then publish it with
-        // an atomic no-clobber hard link: a crash can never leave a
-        // partial backup that a later migration would mistake for the
-        // real pre-desktop catalog.
-        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
-        temp.write_all(&bytes).map_err(|_| ApiError::Storage)?;
-        temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
-        match fs::hard_link(temp.path(), &backup) {
-            Ok(()) => {
-                drop(temp);
-                Ok(true)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let metadata = fs::symlink_metadata(backup).map_err(|_| ApiError::Storage)?;
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    return Err(ApiError::Storage);
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => {
+                // An existing snapshot is only acceptable as a plain
+                // private file; anything else is left untouched.
+                validate_backup_file(&backup)?;
+                // Already byte-identical to the current pre-desktop
+                // catalog → nothing to do. Different content means a
+                // stale snapshot (catalog edited after it was taken,
+                // e.g. by an interrupted earlier attempt) → republish
+                // the exact current bytes; the catalog is still
+                // schema-5 here, so they ARE the pre-desktop catalog.
+                if fs::read(&backup).map_err(|_| ApiError::Storage)? == bytes {
+                    return Ok(false);
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o077 != 0 {
-                        return Err(ApiError::Storage);
-                    }
-                }
+                let temp = self.stage_backup(&bytes)?;
+                temp.persist(&backup).map_err(|_| ApiError::Storage)?;
                 Ok(false)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let temp = self.stage_backup(&bytes)?;
+                match temp.persist_noclobber(&backup) {
+                    Ok(_) => Ok(true),
+                    // A non-cooperating writer published first; accept
+                    // it only when it is a valid private file holding
+                    // the same pre-desktop bytes.
+                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        validate_backup_file(&backup)?;
+                        if fs::read(&backup).map_err(|_| ApiError::Storage)? == bytes {
+                            Ok(false)
+                        } else {
+                            Err(ApiError::Storage)
+                        }
+                    }
+                    Err(_) => Err(ApiError::Storage),
+                }
             }
             Err(_) => Err(ApiError::Storage),
         }
     }
+    /// Stage the pre-desktop snapshot in a sibling temp file (write +
+    /// fsync, owner-only perms); publishing is the caller's choice of
+    /// atomic no-clobber or atomic replace.
+    fn stage_backup(&self, bytes: &[u8]) -> Result<tempfile::NamedTempFile, ApiError> {
+        let parent = self.path.parent().ok_or(ApiError::Storage)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
+        temp.write_all(bytes).map_err(|_| ApiError::Storage)?;
+        temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
+        Ok(temp)
+    }
+}
+/// An existing backup must be a regular, non-symlink file with
+/// owner-only permissions before it is trusted or replaced.
+fn validate_backup_file(path: &std::path::Path) -> Result<(), ApiError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| ApiError::Storage)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(ApiError::Storage);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(ApiError::Storage);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
