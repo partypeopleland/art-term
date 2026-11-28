@@ -441,7 +441,7 @@ where
         }
     };
     shell.close().await;
-    BrokerStatus::parse_status(&raw?)
+    raw
 }
 fn validate_binding(binding: &str) -> Result<(), SessionError> {
     validate_session_name(binding).map_err(Into::into)
@@ -455,7 +455,7 @@ async fn exchange(
     handle: &SessionHandle,
     binding: &str,
     payload: &[u8],
-) -> Result<String, SessionError> {
+) -> Result<BrokerStatus, SessionError> {
     exchange_with_nonce(handle, binding, payload, &new_nonce()).await
 }
 /// `exchange` with an explicit nonce so tests can forge the framed
@@ -465,7 +465,7 @@ pub(super) async fn exchange_with_nonce(
     binding: &str,
     payload: &[u8],
     nonce: &str,
-) -> Result<String, SessionError> {
+) -> Result<BrokerStatus, SessionError> {
     use base64::Engine;
     let command = format!("exec python3 \"$HOME/.local/share/art-term/tools/instance_bridge.py\" control --binding {binding} --nonce {nonce}\n");
     handle.write(command.as_bytes())?;
@@ -509,15 +509,14 @@ pub(super) async fn exchange_with_nonce(
                             if !sent {
                                 return Err(SessionError::Protocol);
                             }
-                            // Every RESULT line is validated as consumed:
-                            // a malformed line fails the exchange even when
-                            // a later line in the same poll carries a
-                            // well-formed reply — the retired configure
-                            // path parsed each line inline with the same
-                            // first-error semantics.
-                            serde_json::from_str::<serde_json::Value>(json)
-                                .map_err(|_| SessionError::Protocol)?;
-                            answer = Some(json.to_string());
+                            // Every RESULT line is parsed as a typed
+                            // BrokerStatus as consumed: a malformed line —
+                            // bad JSON or a reply that fails boundary
+                            // validation — fails the exchange even when a
+                            // later line in the same poll carries a valid
+                            // reply, so the outcome never depends on poll
+                            // boundaries.
+                            answer = Some(BrokerStatus::parse_status(json)?);
                         }
                     }
                 }

@@ -977,10 +977,16 @@ async fn broker_exchange_returns_the_framed_reply_verbatim() {
         .await
         .unwrap();
     handle.preview_flow();
-    let raw = broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce)
+    let status = broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce)
         .await
         .unwrap();
-    assert_eq!(raw, reply);
+    assert!(status.is_cleared());
+    assert_eq!(status.targets().len(), 1);
+    // The typed status serializes back to the exact broker reply shape.
+    assert_eq!(
+        serde_json::to_value(&status).unwrap(),
+        serde_json::from_str::<serde_json::Value>(reply).unwrap()
+    );
     handle.shutdown().await;
     server.await.unwrap();
 }
@@ -992,10 +998,14 @@ async fn broker_exchange_rejects_malformed_result_before_a_valid_one() {
     let ca = identity.ca_der.clone();
     let nonce = "e".repeat(32);
     let valid = r#"{"ok":true,"adapters":1,"targets":[null],"urls":[null]}"#;
-    // Same poll: a malformed RESULT followed by a valid RESULT must fail —
-    // every line is validated as consumed, not just the last one.
+    // Syntactically valid JSON that fails BrokerStatus boundary validation:
+    // serde's sequence form for the reply object.
+    let invalid_status = r#"[true,1,[null]]"#;
+    // Same poll: malformed RESULT lines — bad JSON and invalid status —
+    // followed by a valid RESULT must fail; every line is parsed as a
+    // typed status as consumed, not just the last one.
     let same_poll = format!(
-        "ARTTERM_TOOLS_READY:{nonce}\nARTTERM_TOOLS_RESULT:{nonce}:not-json\nARTTERM_TOOLS_RESULT:{nonce}:{valid}\n"
+        "ARTTERM_TOOLS_READY:{nonce}\nARTTERM_TOOLS_RESULT:{nonce}:not-json\nARTTERM_TOOLS_RESULT:{nonce}:{invalid_status}\nARTTERM_TOOLS_RESULT:{nonce}:{valid}\n"
     );
     let (origin, server) = wss_fixture(
         identity,
@@ -1013,8 +1023,8 @@ async fn broker_exchange_rejects_malformed_result_before_a_valid_one() {
     ));
     handle.shutdown().await;
     server.await.unwrap();
-    // Separate frames: the malformed RESULT still fails before the valid
-    // one can ever be consumed.
+    // Separate frames: an invalid-status RESULT still fails before the
+    // valid one can ever be consumed — poll boundaries change nothing.
     let identity = tls_identity("127.0.0.1", false);
     let ca = identity.ca_der.clone();
     let (origin, server) = wss_fixture(
@@ -1022,8 +1032,10 @@ async fn broker_exchange_rejects_malformed_result_before_a_valid_one() {
         vec![
             wss_notice(0),
             Message::Binary(
-                format!("ARTTERM_TOOLS_READY:{nonce}\nARTTERM_TOOLS_RESULT:{nonce}:not-json\n")
-                    .into_bytes(),
+                format!(
+                    "ARTTERM_TOOLS_READY:{nonce}\nARTTERM_TOOLS_RESULT:{nonce}:{invalid_status}\n"
+                )
+                .into_bytes(),
             ),
             Message::Binary(format!("ARTTERM_TOOLS_RESULT:{nonce}:{valid}\n").into_bytes()),
         ],
