@@ -70,8 +70,8 @@ impl RuntimeSessions {
             "桌面或連線已變更"
         );
         Ok(ScreenshotDto {
-            mime: shot.mime,
-            base64: shot.image_base64,
+            mime: shot.mime.as_str().to_owned(),
+            base64: shot.to_base64(),
             source: selected.name,
             desktop_id: Some(selected.id),
             desktop_revision: Some(selected.revision),

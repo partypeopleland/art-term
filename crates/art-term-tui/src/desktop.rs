@@ -1,6 +1,6 @@
 use crate::backend::{BackendError, Connector, Result, ScreenSelection};
 use art_term_core::{
-    instance_mcp::{DesktopProfile, DesktopSnapshot, Mcp},
+    instance_mcp::{verify_connection, DesktopProfile, DesktopSnapshot},
     instance_restore,
     openab::{
         api::{AdminClient, ApiError},
@@ -231,10 +231,9 @@ impl Context {
     }
 
     async fn validate_source(&self, snapshot: DesktopSnapshot) -> Result<()> {
-        let mut mcp = Mcp::connect(snapshot)
+        verify_connection(snapshot)
             .await
             .map_err(|_| ApiError::Protocol)?;
-        mcp.close().await;
         Ok(())
     }
 

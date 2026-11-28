@@ -71,7 +71,7 @@ async fn main() {
                 },
             )
             .await?;
-            out["image"] = serde_json::Value::String(shot.image_base64);
+            out["image"] = serde_json::Value::String(shot.to_base64());
         }
         Ok::<_, anyhow::Error>(out)
     }

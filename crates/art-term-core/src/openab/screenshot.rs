@@ -482,7 +482,7 @@ pub async fn decode_screenshot(json: serde_json::Value) -> Result<ShotImage, Ses
         return Err(SessionError::Protocol);
     }
     Ok(ShotImage {
-        mime: image.mime,
+        mime: image.mime.as_str().to_owned(),
         image_base64: wire,
         width: image.width,
         height: image.height,
