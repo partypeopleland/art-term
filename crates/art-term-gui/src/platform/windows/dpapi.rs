@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn native_host_store_reload_edit_delete_and_corruption() {
         use art_term_core::{
-            connections::{Category, CodingCli, ConnectionMetadata},
+            connections::{Category, CodingCli, ConnectionMetadata, DesktopTransport},
             openab::profiles::HostStore,
         };
         use std::{
@@ -225,7 +225,7 @@ mod tests {
         let metadata = ConnectionMetadata {
             display_name: None,
             category: Category::Agent,
-            desktop_transport: Some("runtime-mcp".into()),
+            desktop_transport: Some(DesktopTransport::RuntimeMcp),
             coding_cli: Some(CodingCli {
                 id: "fixture-cli".into(),
                 name: "Fixture CLI".into(),

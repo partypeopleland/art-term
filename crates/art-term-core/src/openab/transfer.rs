@@ -1,6 +1,6 @@
 //! Strict, bounded portable connection files. Sensitive owners never implement IPC Serialize.
 use super::{api::ApiError, profiles::canonical_origin, secret::Secret};
-use crate::connections::{Category, CodingCli, ConnectionMetadata};
+use crate::connections::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Nonce,
@@ -24,7 +24,7 @@ struct Metadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
     category: Category,
-    desktop_transport: Option<String>,
+    desktop_transport: Option<DesktopTransport>,
     coding_cli: Option<Cli>,
 }
 #[derive(Serialize, Deserialize)]
@@ -40,7 +40,7 @@ impl From<&ConnectionMetadata> for Metadata {
         Self {
             display_name: m.display_name.clone(),
             category: m.category,
-            desktop_transport: m.desktop_transport.clone(),
+            desktop_transport: m.desktop_transport,
             coding_cli: m.coding_cli.as_ref().map(|c| Cli {
                 id: c.id.clone(),
                 name: c.name.clone(),

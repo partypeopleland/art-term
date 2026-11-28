@@ -1,4 +1,5 @@
 use super::*;
+use crate::connections::DesktopTransport;
 use crate::openab::{
     profiles::{ExportSelection, HostStore, ImportAction, ImportSelection},
     secret::{CredentialCipher, CredentialContext},
@@ -22,7 +23,7 @@ fn payload(private: bool) -> Payload {
             metadata: ConnectionMetadata {
                 display_name: None,
                 category: Category::Agent,
-                desktop_transport: Some("runtime-mcp".into()),
+                desktop_transport: Some(DesktopTransport::RuntimeMcp),
                 coding_cli: Some(CodingCli {
                     id: "assistant".into(),
                     name: "Assistant".into(),
@@ -175,19 +176,18 @@ fn reject_untrusted_files_and_authenticated_changes() {
             Err(ApiError::Auth)
         ));
     }
-    for kind in 0..7 {
+    for kind in 0..6 {
         let mut p = payload(false);
         match kind {
             0 => p.entries[0].name = "x".repeat(129),
             1 => p.entries[0].origin = "http://example.test".into(),
-            2 => p.entries[0].metadata.desktop_transport = Some("ssh".into()),
-            3 => p.entries[0].metadata.coding_cli.as_mut().unwrap().args = vec!["a".repeat(1025)],
-            4 => {
+            2 => p.entries[0].metadata.coding_cli.as_mut().unwrap().args = vec!["a".repeat(1025)],
+            3 => {
                 let mut other = payload(false).entries.remove(0);
                 other.origin = "https://AGENT.example.test:443/".into();
                 p.entries.push(other);
             }
-            5 => {
+            4 => {
                 p.entries = (0..65)
                     .map(|i| {
                         let mut e = payload(false).entries.remove(0);
@@ -200,6 +200,15 @@ fn reject_untrusted_files_and_authenticated_changes() {
         }
         assert!(encode(p, None).is_err());
     }
+    // An unknown transport string is unrepresentable in the domain type;
+    // the wire boundary rejects it during decode instead.
+    let text = String::from_utf8(encode(payload(false), None).unwrap()).unwrap();
+    let bad = text.replace(
+        "\"desktop_transport\":\"runtime-mcp\"",
+        "\"desktop_transport\":\"ssh\"",
+    );
+    assert_ne!(bad, text);
+    assert!(decode(bad.as_bytes()).is_err());
     assert!(Secret::new("x".repeat(1025)).is_err());
 }
 struct Cipher {

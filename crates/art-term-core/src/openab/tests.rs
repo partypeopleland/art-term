@@ -142,7 +142,7 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
     let metadata = ConnectionMetadata {
         display_name: None,
         category: Category::Agent,
-        desktop_transport: Some("runtime-mcp".into()),
+        desktop_transport: Some(DesktopTransport::RuntimeMcp),
         coding_cli: Some(CodingCli {
             id: "assistant".into(),
             name: "Assistant".into(),
@@ -186,7 +186,7 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
     assert_eq!(resolved, metadata); // catalog Host overridden by persisted Agent.
     let without_catalog = resolve_metadata(snapshot.profile.metadata.as_ref(), None, &p.base_url);
     let frozen = mapping_from_metadata(&without_catalog);
-    assert!(matches!(frozen.route, Some(DesktopRoute::Native)));
+    assert!(frozen.is_some());
     assert_eq!(
         next.metadata
             .as_ref()
@@ -212,9 +212,8 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
         Some(&catalog),
         &p.base_url
     ))
-    .route
     .is_none());
-    assert!(matches!(frozen.route, Some(DesktopRoute::Native))); // snapshot stays frozen.
+    assert!(frozen.is_some()); // snapshot stays frozen.
     let raw = std::fs::read(&path).unwrap();
     let mut invalid = metadata;
     invalid

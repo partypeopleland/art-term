@@ -37,7 +37,7 @@ impl RuntimeSessions {
                 kind: "host".into(),
                 running: true,
                 phase: if attached { "attached" } else { "ready" }.into(),
-                desktop_available: target.desktop.as_ref().is_some_and(|m| m.route.is_some()),
+                desktop_available: target.desktop.is_some(),
             });
         }
         // A changed profile or session incarnation invalidates the old target;
@@ -65,7 +65,7 @@ impl RuntimeSessions {
             kind: "host".into(),
             running: true,
             phase: if attached { "attached" } else { "ready" }.into(),
-            desktop_available: desktop.as_ref().is_some_and(|m| m.route.is_some()),
+            desktop_available: desktop.is_some(),
         };
         targets.insert(
             id,
@@ -204,7 +204,7 @@ impl RuntimeSessions {
                     next_generation: AtomicU64::new(2),
                     // Frozen from the verified target — a later mapping
                     // change can never retarget this session's preview.
-                    desktop_route: target.desktop.as_ref().and_then(|m| m.route.clone()),
+                    desktop_route: target.desktop,
                     desktop_enabled: AtomicBool::new(false),
                     selected_desktop: Mutex::new(None),
                     preview_cancel: watch::channel(0).0,

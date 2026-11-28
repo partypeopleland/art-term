@@ -10,7 +10,7 @@ use art_term_core::{
         secret::Secret,
         session::{OutputEvent, Recovery, SessionBinding, SessionError, SessionHandle},
     },
-    runtime_preview::{DesktopRoute, RuntimeMapping},
+    runtime_preview::RuntimeMapping,
     session_io::{DesktopStateDto, HostDto, ScreenshotDto, SessionDto, TargetDto},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -154,10 +154,10 @@ pub struct Connection {
     recovery: Recovery,
     cancel: watch::Sender<bool>,
     next_generation: AtomicU64,
-    /// Frozen at open from the verified target — the only route a
-    /// live session's preview may ever use (legacy endpoint or the
-    /// runtime's own `runtime-mcp` admin API; never both).
-    desktop_route: Option<DesktopRoute>,
+    /// Frozen at open from the verified target — `Some` means the
+    /// only route a live session's preview may ever use (the runtime's
+    /// own `runtime-mcp` admin API); `None` denies preview entirely.
+    desktop_route: Option<RuntimeMapping>,
     desktop_enabled: AtomicBool,
     selected_desktop: Mutex<Option<art_term_core::instance_mcp::DesktopProfile>>,
     preview_cancel: watch::Sender<u64>,
@@ -322,13 +322,13 @@ pub async fn gui_runtime_sessions(
     // Exact canonical-origin mapping only — an unmapped runtime Host
     // simply reports no desktop availability (deny is the default).
     let mapping = if let Some(local) = snapshot.profile.metadata.as_ref() {
-        Some(art_term_core::runtime_preview::mapping_from_metadata(
+        art_term_core::runtime_preview::mapping_from_metadata(
             &art_term_core::runtime_preview::resolve_metadata(
                 Some(local),
                 hosts.connections.as_ref(),
                 &snapshot.profile.base_url,
             ),
-        ))
+        )
     } else {
         preview
             .mapped(&snapshot.profile.base_url)
@@ -359,7 +359,7 @@ pub async fn gui_runtime_sessions(
     Ok(HostDto {
         id,
         label: snapshot.profile.name,
-        desktop_available: mapping.as_ref().is_some_and(|m| m.route.is_some()),
+        desktop_available: mapping.is_some(),
         targets,
     })
 }
@@ -382,13 +382,13 @@ pub async fn gui_runtime_create_session(
         return Err(ApiError::StateChanged.into());
     }
     let mapping = if let Some(local) = snapshot.profile.metadata.as_ref() {
-        Some(art_term_core::runtime_preview::mapping_from_metadata(
+        art_term_core::runtime_preview::mapping_from_metadata(
             &art_term_core::runtime_preview::resolve_metadata(
                 Some(local),
                 hosts.connections.as_ref(),
                 &snapshot.profile.base_url,
             ),
-        ))
+        )
     } else {
         preview
             .mapped(&snapshot.profile.base_url)
