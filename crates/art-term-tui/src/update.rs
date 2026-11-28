@@ -1,6 +1,22 @@
-use art_term_core::release::{self, Platform, ReleaseClient, UpdateStatus};
+use art_term_core::release::{self, ReleaseClient, UpdateStatus};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+
+fn linux_archive_name(version: &release::ReleaseVersion) -> String {
+    format!("art-term-{version}-linux-x86_64.tar.gz")
+}
+
+fn linux_manifest_name(version: &release::ReleaseVersion) -> String {
+    format!("art-term-{version}-linux-x86_64.manifest.json")
+}
+
+fn required_assets(version: &release::ReleaseVersion) -> Vec<String> {
+    vec![
+        linux_archive_name(version),
+        linux_manifest_name(version),
+        release::SHA256SUMS_NAME.to_string(),
+    ]
+}
 
 pub(crate) struct UpdateCheck {
     pub current: String,
@@ -37,7 +53,7 @@ pub(crate) async fn check() -> Result<UpdateCheck, String> {
     }
     let client = ReleaseClient::new().map_err(|error| error.to_string())?;
     match client
-        .check_for_update(Platform::Linux, current)
+        .check_for_update(current, required_assets)
         .await
         .map_err(|error| error.to_string())?
     {
@@ -63,15 +79,15 @@ pub(crate) async fn install() -> Result<UpdateInstall, String> {
     }
     let client = ReleaseClient::new().map_err(|error| error.to_string())?;
     let status = client
-        .check_for_update(Platform::Linux, current)
+        .check_for_update(current, required_assets)
         .await
         .map_err(|error| error.to_string())?;
     let UpdateStatus::Available { release, .. } = status else {
         return Err("目前已是最新版本，沒有可安裝的更新。".to_string());
     };
     let version = release.version.to_string();
-    let archive_name = format!("art-term-{version}-linux-x86_64.tar.gz");
-    let manifest_name = release::linux_manifest_name(&release.version);
+    let archive_name = linux_archive_name(&release.version);
+    let manifest_name = linux_manifest_name(&release.version);
     let sums = client
         .sha256_sums(&release)
         .await
