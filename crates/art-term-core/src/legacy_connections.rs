@@ -210,8 +210,14 @@ fn parse_v4(raw: RawFile) -> Result<Connections> {
             is_legacy_slug(&c.id) && ids.insert(c.id.clone()),
             "invalid or duplicate connection id"
         );
-        // Same 128-byte profile-name rule as schema v5 — one validator,
-        // no divergent legacy bound.
+        // Control characters are rejected on the RAW value — trimming
+        // first would silently strip them ("\tHost" -> "Host"). Ordinary
+        // surrounding whitespace still trims; the 128-byte bound applies
+        // to the trimmed name, same as schema v5.
+        ensure!(
+            !c.name.chars().any(char::is_control),
+            "invalid connection name"
+        );
         crate::model::validate_profile_name(c.name.trim())
             .map_err(|_| anyhow::anyhow!("invalid connection name"))?;
         let origin = crate::model::canonical_origin(&c.openab_pty_url)
@@ -525,6 +531,10 @@ coding_cli = { id = "another", name = "Another CLI", command = "another-cli", ar
                 r#"name = "Agent""#,
                 &format!(r#"name = "{}""#, "x".repeat(129)),
             ),
+            // Control characters are rejected on the RAW name — trimming
+            // must not launder "\tHost" into "Host".
+            UNIFIED.replace(r#"name = "My workstation""#, "name = \"\\tHost\""),
+            UNIFIED.replace(r#"name = "My workstation""#, "name = \"Ho\\nst\""),
             format!("{UNIFIED}\npassword = \"not-public\""),
             "schema_version = 4\nruntime_agents = []\nconnections = []".to_owned(),
             "schema_version = 4".into(),
@@ -532,6 +542,10 @@ coding_cli = { id = "another", name = "Another CLI", command = "another-cli", ar
             assert!(parse(&source).is_err(), "accepted invalid schema4");
         }
         assert!(parse("schema_version = 4\nconnections = []").is_ok());
+        // Ordinary surrounding whitespace still trims and is accepted.
+        assert!(
+            parse(&UNIFIED.replace(r#"name = "My workstation""#, "name = \"  Padded  \"")).is_ok()
+        );
         let mut many = "schema_version = 4\n".to_owned();
         for i in 0..65 {
             many.push_str(&format!("[[connections]]\nid=\"c{i}\"\nname=\"n\"\ncategory=\"host\"\nopenab_pty_url=\"https://c{i}.test/\"\n"));

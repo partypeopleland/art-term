@@ -26,7 +26,7 @@ use std::{
 };
 
 const SCHEMA: u32 = 1;
-/// On-disk document versions; schema 6 adds the opaque `desktops` extension.
+/// On-disk document versions; schema 6 adds the strict `desktops` extension.
 const DOC_SCHEMA_HOSTS: u32 = 5;
 const DOC_SCHEMA_DESKTOPS: u32 = 6;
 const DOC_SCHEMA_VERSIONS: [i64; 2] = [DOC_SCHEMA_HOSTS as i64, DOC_SCHEMA_DESKTOPS as i64];
@@ -534,12 +534,20 @@ impl HostStore {
         }
         // The one-time pre-desktop migration snapshot is written only
         // after the candidate fully validated, serialized and passed the
-        // size check, so a rejected save never consumes it. persist_bytes
-        // still re-checks the path and fingerprint before replacing.
+        // size check. persist_bytes still re-checks the path and
+        // fingerprint before replacing; if the persist fails, the backup
+        // this attempt created is rolled back so it can never outlive a
+        // catalog that did not actually migrate.
+        let mut created_backup = false;
         if guard.desktops.is_empty() && !candidate.desktops.is_empty() {
-            self.backup_before_desktops(&guard.fingerprint)?;
+            created_backup = self.backup_before_desktops(&guard.fingerprint)?;
         }
-        self.persist_bytes(&bytes, guard)?;
+        if let Err(error) = self.persist_bytes(&bytes, guard) {
+            if created_backup {
+                let _ = fs::remove_file(self.path.with_file_name("connections.pre-desktops.toml"));
+            }
+            return Err(error);
+        }
         let mut next = candidate;
         next.fingerprint = fingerprint(Some(&bytes));
         *guard = next;

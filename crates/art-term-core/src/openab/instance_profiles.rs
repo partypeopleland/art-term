@@ -207,13 +207,16 @@ impl HostStore {
     /// One-time snapshot of the pre-desktop catalog, invoked from `save`
     /// only after the candidate validated and serialized. `expected` is
     /// the fingerprint `ensure_source` already verified, so a concurrent
-    /// external edit aborts before the backup is written.
+    /// external edit aborts before the backup is written. Returns whether
+    /// THIS call created the file, so `save` can roll it back when the
+    /// catalog persist fails — the backup may only exist for a catalog
+    /// that actually migrated.
     pub(super) fn backup_before_desktops(
         &self,
         expected: &Option<Vec<u8>>,
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let Some(bytes) = read_source(&self.path)? else {
-            return Ok(());
+            return Ok(false);
         };
         if fingerprint(Some(&bytes)) != *expected {
             return Err(ApiError::StateChanged);
@@ -228,8 +231,16 @@ impl HostStore {
         }
         match options.open(&backup) {
             Ok(mut file) => {
-                file.write_all(&bytes).map_err(|_| ApiError::Storage)?;
-                file.sync_all().map_err(|_| ApiError::Storage)?;
+                let written = file
+                    .write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|_| ApiError::Storage);
+                if written.is_err() {
+                    // Never leave a partial snapshot behind.
+                    drop(file);
+                    let _ = fs::remove_file(&backup);
+                }
+                written.map(|()| true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let metadata = fs::symlink_metadata(backup).map_err(|_| ApiError::Storage)?;
@@ -243,10 +254,10 @@ impl HostStore {
                         return Err(ApiError::Storage);
                     }
                 }
+                Ok(false)
             }
-            Err(_) => return Err(ApiError::Storage),
+            Err(_) => Err(ApiError::Storage),
         }
-        Ok(())
     }
 }
 
