@@ -1735,29 +1735,25 @@ async fn large_output_waits_for_renderer(historic: bool) {
 }
 
 #[test]
-fn newer_connection_document_preserves_inactive_desktops_through_host_edits() {
+fn host_edits_preserve_valid_schema6_desktops_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let host = store
         .add("Existing".into(), "https://example.test/".into(), secret())
         .unwrap();
-    drop(store);
-    let mut document: toml::Value =
-        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let desktops: toml::Value = toml::from_str("desktops = [{ id = 'saved-desktop', revision = 7, name = 'Saved', mcpUrl = 'https://desktop.test/mcp', tokenPresent = true, token_ciphertext = [77, 88], extra = { keep = 'untouched' } }]").unwrap();
-    document["schema_version"] = toml::Value::Integer(6);
-    document
-        .as_table_mut()
-        .unwrap()
-        .insert("desktops".into(), desktops["desktops"].clone());
-    std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
-    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
-    assert_eq!(store.list().unwrap(), vec![host.clone()]);
-    assert_eq!(
-        store.snapshot(&host.id).unwrap().credential.expose(),
-        secret().expose()
-    );
+    let desktop = store
+        .save_desktop(
+            None,
+            None,
+            "Saved".into(),
+            "https://desktop.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["schema_version"].as_integer(), Some(6));
+    let desktops = saved["desktops"].clone();
     let edited = store
         .update(
             &host.id,
@@ -1774,12 +1770,14 @@ fn newer_connection_document_preserves_inactive_desktops_through_host_edits() {
     store.delete(&added.id, added.revision).unwrap();
     let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(saved["schema_version"].as_integer(), Some(6));
-    assert_eq!(saved["desktops"], desktops["desktops"]);
-    assert!(HostStore::load(path, Arc::new(FixtureCipher))
-        .unwrap()
-        .list()
-        .unwrap()
-        .is_empty());
+    assert_eq!(saved["desktops"], desktops);
+    let reloaded = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
+    assert!(reloaded.list().unwrap().is_empty());
+    assert_eq!(reloaded.desktops().unwrap(), vec![desktop.clone()]);
+    assert_eq!(
+        reloaded.desktop(&desktop.id).unwrap().token.expose(),
+        secret().expose()
+    );
 }
 
 #[test]
@@ -1787,11 +1785,62 @@ fn standalone_desktop_rejects_plaintext_or_malformed_schema6_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
     std::fs::write(&path, "schema_version = 6\nconnections = []\n[[desktops]]\nid = 'broken'\ntoken = 'must-not-be-accepted'\n").unwrap();
-    let store = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
     assert!(
-        store.desktops().is_err(),
-        "active desktop catalog must reject unvalidated plaintext/unknown records"
+        HostStore::load(path, Arc::new(FixtureCipher)).is_err(),
+        "load must fail fast on unvalidated plaintext/unknown schema-6 records"
     );
+}
+
+#[test]
+fn corrupt_desktop_ciphertext_fails_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    drop(store);
+    // Flip one ciphertext byte: the sealed token no longer authenticates
+    // under its credential context, so startup must refuse the catalog.
+    let mut document: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let ciphertext = document["desktops"][0]["token_ciphertext"]
+        .as_array_mut()
+        .unwrap();
+    let first = ciphertext[0].as_integer().unwrap();
+    ciphertext[0] = toml::Value::Integer(first ^ 1);
+    std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    assert!(HostStore::load(path, Arc::new(FixtureCipher)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn persist_io_failure_reports_storage_not_state_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    let host = store
+        .add("Fixture".into(), "https://example.test/".into(), secret())
+        .unwrap();
+    // A read-only parent makes the atomic temp-file create fail — an OS
+    // error, which must surface as Storage rather than StateChanged.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = store.update(
+        &host.id,
+        host.revision,
+        "Renamed".into(),
+        host.base_url.clone(),
+        None,
+    );
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result.unwrap_err(), ApiError::Storage);
 }
 
 #[test]
@@ -1921,16 +1970,13 @@ fn standalone_desktop_token_context_and_host_import_preserve_the_catalog() {
         toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     document["desktops"][0]["revision"] = toml::Value::Integer(2);
     std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
-    let tampered = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
-    assert!(
-        tampered.desktop(&desktop.id).is_err(),
-        "desktop revision must authenticate the token"
-    );
-    assert_eq!(
-        tampered.list().unwrap().len(),
-        1,
-        "invalid desktop data must not destroy Hosts"
-    );
+    // The revision is part of the token's credential context: tampering
+    // breaks unsealing, so the fail-fast load refuses the whole catalog
+    // while leaving the on-disk Hosts untouched.
+    assert!(HostStore::load(path.clone(), Arc::new(FixtureCipher)).is_err());
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("import.example"));
 }
 
 #[test]
@@ -2049,22 +2095,18 @@ fn persisted_padded_display_name_is_rejected_on_load() {
 }
 
 #[test]
-fn legacy_desktop_noncanonical_uuid_spelling_still_loads() {
+fn desktop_noncanonical_uuid_spelling_fails_load() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
-    // Schema-6 desktop written before strict UUID enforcement: the
-    // uppercase spelling is part of the credential AAD and must stay
-    // readable verbatim.
+    // The uppercase spelling is not the canonical form `Uuid::to_string`
+    // produces; since the id is credential-AAD material, load rejects it
+    // instead of silently keeping an unreadable spelling on disk.
     std::fs::write(
         &path,
         "schema_version = 6\nconnections = []\n[[desktops]]\nid = \"3F6B1C2E-8A4D-4E5F-9B7C-0D1E2F3A4B5C\"\nrevision = 1\nname = \"Desk\"\nmcpUrl = \"https://desk.example/mcp\"\ntokenPresent = true\ntoken_ciphertext = [1, 2, 3]\n",
     )
     .unwrap();
-    let store = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
-    let desktops = store.desktops().unwrap();
-    assert_eq!(desktops.len(), 1);
-    assert_eq!(desktops[0].id, "3F6B1C2E-8A4D-4E5F-9B7C-0D1E2F3A4B5C");
-    assert!(desktops[0].token_present);
+    assert!(HostStore::load(path, Arc::new(FixtureCipher)).is_err());
 }
 
 #[test]

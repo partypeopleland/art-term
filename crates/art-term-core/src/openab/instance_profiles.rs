@@ -1,12 +1,9 @@
 //! Standalone encrypted desktop catalog. Host-only operations keep the opaque
 //! desktop extension byte-for-value, including data from a newer app version.
-use super::{
-    check_path, encode, read_source, validate_records, Document, HostStore, Record,
-    DOC_SCHEMA_DESKTOPS, DOC_SCHEMA_HOSTS, MAX_FILE,
-};
+use super::{read_source, HostStore};
 use crate::openab::api::ApiError;
 use crate::{
-    model::{validate_profile_name, DesktopProfile, DesktopSnapshot},
+    model::{is_canonical_uuid, validate_profile_name, DesktopProfile, DesktopSnapshot},
     secret::{CredentialContext, Secret},
 };
 use serde::{Deserialize, Serialize};
@@ -33,7 +30,7 @@ pub(super) struct DiskDesktop {
     pub token_ciphertext: Vec<u8>,
 }
 impl DiskDesktop {
-    fn into_record(self) -> Result<DesktopRecord, ApiError> {
+    pub(super) fn into_record(self) -> Result<DesktopRecord, ApiError> {
         if self.legacy_token_present == Some(false) {
             return Err(ApiError::Protocol);
         }
@@ -48,7 +45,7 @@ impl DiskDesktop {
             token_ciphertext: self.token_ciphertext,
         })
     }
-    fn from_record(record: &DesktopRecord) -> Self {
+    pub(super) fn from_record(record: &DesktopRecord) -> Self {
         Self {
             id: record.profile.id.clone(),
             revision: record.profile.revision,
@@ -72,7 +69,7 @@ pub(super) fn desktop_context(profile: &DesktopProfile) -> CredentialContext {
         revision: profile.revision,
     }
 }
-fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
+pub(super) fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     if items.len() > 64 {
         return Err(ApiError::Capacity);
     }
@@ -80,10 +77,10 @@ fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     for item in items {
         let p = &item.profile;
         validate_profile_name(&p.name).map_err(|_| ApiError::Protocol)?;
-        // Parse-only UUID check — non-canonical spellings (e.g. uppercase)
-        // are part of the credential AAD and stay readable; strict
-        // canonical enforcement is scheduled for a later phase.
-        if uuid::Uuid::parse_str(&p.id).is_err()
+        // Desktop ids are credential-AAD material: only the canonical
+        // lowercase UUID spelling loads, so hand-edited uppercase ids
+        // fail fast at startup instead of at first Screen use.
+        if !is_canonical_uuid(&p.id)
             || !ids.insert(&p.id)
             || p.revision == 0
             || !p.token_present
@@ -98,45 +95,21 @@ fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     Ok(())
 }
 impl HostStore {
-    pub(super) fn desktop_records(&self) -> Result<Vec<DesktopRecord>, ApiError> {
-        self.ensure_source()?;
-        let Some(bytes) = read_source(&self.path)? else {
-            return Ok(Vec::new());
-        };
-        let value: toml::Value =
-            toml::from_str(std::str::from_utf8(&bytes).map_err(|_| ApiError::Protocol)?)
-                .map_err(|_| ApiError::Protocol)?;
-        let Some(raw) = value.get("desktops") else {
-            return Ok(Vec::new());
-        };
-        if value
-            .get("schema_version")
-            .and_then(toml::Value::as_integer)
-            != Some(i64::from(DOC_SCHEMA_DESKTOPS))
-        {
-            return Err(ApiError::Protocol);
-        }
-        let disks: Vec<DiskDesktop> = raw.clone().try_into().map_err(|_| ApiError::Protocol)?;
-        let records = disks
-            .into_iter()
-            .map(DiskDesktop::into_record)
-            .collect::<Result<Vec<_>, _>>()?;
-        validate(&records)?;
-        Ok(records)
-    }
     pub fn desktops(&self) -> Result<Vec<DesktopProfile>, ApiError> {
-        let _guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        Ok(self
-            .desktop_records()?
-            .into_iter()
-            .map(|item| item.profile)
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        Ok(state
+            .desktops
+            .iter()
+            .map(|item| item.profile.clone())
             .collect())
     }
     pub fn desktop(&self, id: &str) -> Result<DesktopSnapshot, ApiError> {
-        let _guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        let item = self
-            .desktop_records()?
-            .into_iter()
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        let item = state
+            .desktops
+            .iter()
             .find(|item| item.profile.id == id)
             .ok_or(ApiError::StateChanged)?;
         let token = self
@@ -146,7 +119,7 @@ impl HostStore {
             return Err(ApiError::Protocol);
         }
         Ok(DesktopSnapshot {
-            profile: item.profile,
+            profile: item.profile.clone(),
             token,
         })
     }
@@ -160,8 +133,9 @@ impl HostStore {
     ) -> Result<DesktopProfile, ApiError> {
         validate_profile_name(&name).map_err(|_| ApiError::Protocol)?;
         let url = crate::model::canonical_mcp_url(&url).map_err(|_| ApiError::Protocol)?;
-        let records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        let mut desktops = self.desktop_records()?;
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        let mut desktops = guard.desktops.clone();
         let index = match (id, expected_revision) {
             (None, None) => None,
             (Some(id), Some(revision)) => Some(
@@ -213,67 +187,23 @@ impl HostStore {
         } else {
             desktops.push(item);
         }
-        self.save_desktop_records(&records, &desktops)?;
+        let mut candidate = guard.clone();
+        candidate.desktops = desktops;
+        self.save(&mut guard, candidate)?;
         Ok(profile)
     }
     pub fn delete_desktop(&self, id: &str, expected_revision: u64) -> Result<(), ApiError> {
-        let records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        let mut desktops = self.desktop_records()?;
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        let mut desktops = guard.desktops.clone();
         let index = desktops
             .iter()
             .position(|item| item.profile.id == id && item.profile.revision == expected_revision)
             .ok_or(ApiError::StateChanged)?;
         desktops.remove(index);
-        self.save_desktop_records(&records, &desktops)
-    }
-    pub(super) fn save_desktop_records(
-        &self,
-        records: &[Record],
-        desktops: &[DesktopRecord],
-    ) -> Result<(), ApiError> {
-        let bytes = self.encode_desktop_records(records, desktops)?;
-        self.persist_bytes(&bytes)
-    }
-    pub(super) fn encode_desktop_records(
-        &self,
-        records: &[Record],
-        desktops: &[DesktopRecord],
-    ) -> Result<Vec<u8>, ApiError> {
-        check_path(&self.path)?;
-        self.ensure_source()?;
-        validate_records(records)?;
-        validate(desktops)?;
-        let source = read_source(&self.path)?;
-        let mut document: Document = toml::from_str(
-            std::str::from_utf8(&encode(records, source.as_deref())?)
-                .map_err(|_| ApiError::Protocol)?,
-        )
-        .map_err(|_| ApiError::Protocol)?;
-        document.schema_version = if desktops.is_empty() {
-            DOC_SCHEMA_HOSTS
-        } else {
-            DOC_SCHEMA_DESKTOPS
-        };
-        document.desktops = if desktops.is_empty() {
-            None
-        } else {
-            Some(
-                desktops
-                    .iter()
-                    .map(|record| {
-                        toml::Value::try_from(DiskDesktop::from_record(record))
-                            .map_err(|_| ApiError::Protocol)
-                    })
-                    .collect::<Result<_, _>>()?,
-            )
-        };
-        let bytes = toml::to_string(&document)
-            .map_err(|_| ApiError::Protocol)?
-            .into_bytes();
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(ApiError::Capacity);
-        }
-        Ok(bytes)
+        let mut candidate = guard.clone();
+        candidate.desktops = desktops;
+        self.save(&mut guard, candidate)
     }
     pub(super) fn backup_before_desktops(&self) -> Result<(), ApiError> {
         let Some(bytes) = read_source(&self.path)? else {

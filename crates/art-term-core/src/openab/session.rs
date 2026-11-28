@@ -672,7 +672,10 @@ impl SessionHandle {
         let result = self
             .commands
             .try_send(Command::Input(input))
-            .map_err(|_| SessionError::Capacity);
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => SessionError::Capacity,
+                mpsc::error::TrySendError::Closed(_) => SessionError::StateChanged,
+            });
         drop(q);
         result
     }
@@ -1265,6 +1268,16 @@ mod tests {
             Err(SessionError::SlowConsumer)
         );
         assert_eq!(q.bytes, OUTPUT_BYTES);
+    }
+    #[test]
+    fn write_distinguishes_full_and_closed_command_channels() {
+        let (handle, rx, _cancel) = handle();
+        for _ in 0..COMMAND_CHANNEL {
+            handle.write(b"x").unwrap();
+        }
+        assert_eq!(handle.write(b"x"), Err(SessionError::Capacity));
+        drop(rx);
+        assert_eq!(handle.write(b"x"), Err(SessionError::StateChanged));
     }
     #[test]
     fn cursor_gap_overlap_and_offset_overflow_remain_byte_exact() {

@@ -210,20 +210,25 @@ fn parse_v4(raw: RawFile) -> Result<Connections> {
             is_legacy_slug(&c.id) && ids.insert(c.id.clone()),
             "invalid or duplicate connection id"
         );
-        ensure!(valid_display(&c.name, 80), "invalid connection name");
+        // Same 128-byte profile-name rule as schema v5 — one validator,
+        // no divergent legacy bound.
+        crate::model::validate_profile_name(c.name.trim())
+            .map_err(|_| anyhow::anyhow!("invalid connection name"))?;
         let origin = crate::model::canonical_origin(&c.openab_pty_url)
             .map_err(|_| anyhow::anyhow!("invalid openab_pty_url"))?;
         ensure!(
             origins.insert(origin.clone()),
             "duplicate connection origin"
         );
-        let metadata = ConnectionMetadata {
+        let mut metadata = ConnectionMetadata {
             display_name: c.display_name,
             category: c.category,
             desktop_transport: c.desktop_transport,
             coding_cli: c.coding_cli,
         };
-        metadata.validate()?;
+        // Write-path parity with v5: reject control characters on the raw
+        // value, then trim/blank-normalize display_name before validating.
+        metadata.normalize_and_validate()?;
         connections.push(Connection {
             id: c.id,
             name: c.name.trim().into(),
@@ -518,7 +523,7 @@ coding_cli = { id = "another", name = "Another CLI", command = "another-cli", ar
             ),
             UNIFIED.replace(
                 r#"name = "Agent""#,
-                &format!(r#"name = "{}""#, "x".repeat(81)),
+                &format!(r#"name = "{}""#, "x".repeat(129)),
             ),
             format!("{UNIFIED}\npassword = \"not-public\""),
             "schema_version = 4\nruntime_agents = []\nconnections = []".to_owned(),

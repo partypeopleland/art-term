@@ -866,3 +866,29 @@ fn public_transfer_preserves_optional_chinese_display_name_and_legacy_defaults()
     };
     assert!(legacy.entries[0].metadata.display_name.is_none());
 }
+
+#[test]
+fn encrypted_export_requires_every_host_credential_and_screen_token() {
+    let password = || Zeroizing::new("fixture password".into());
+    // A Host entry without its credential is a protocol violation, not
+    // a capacity failure — encryption must never start with a gap.
+    assert!(matches!(
+        encode(payload(false), Some(password())),
+        Err(ApiError::Protocol)
+    ));
+    // Same fence for a Screen entry missing its token while the Host
+    // credential is present.
+    let mut missing_token = screen_payload(true, true);
+    missing_token.desktops[0].token = None;
+    assert!(matches!(
+        encode(missing_token, Some(password())),
+        Err(ApiError::Protocol)
+    ));
+    // And the reverse mix: Screen token present, Host credential absent.
+    let mut missing_credential = screen_payload(true, true);
+    missing_credential.entries[0].credential = None;
+    assert!(matches!(
+        encode(missing_credential, Some(password())),
+        Err(ApiError::Protocol)
+    ));
+}

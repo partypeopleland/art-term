@@ -48,9 +48,10 @@ struct Document {
     #[serde(default, skip_serializing_if = "is_false")]
     development_mode: bool,
     connections: Vec<DiskConnection>,
-    // Preserve newer desktop settings without enabling or decrypting them.
+    // Schema-6 desktops decode into their strict DTO at load; the
+    // in-memory StoreState owns the validated records from then on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    desktops: Option<Vec<toml::Value>>,
+    desktops: Option<Vec<instance_profiles::DiskDesktop>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +70,15 @@ struct DiskConnection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_ciphertext: Option<Vec<u8>>,
 }
-fn decode(bytes: &[u8]) -> Result<Vec<Record>, ApiError> {
+/// Fully decoded on-disk state: Host records, schema-6 desktop records
+/// and the development flag. Secrets stay sealed until `HostStore::load`
+/// authenticates every ciphertext against its context.
+struct Decoded {
+    hosts: Vec<Record>,
+    desktops: Vec<instance_profiles::DesktopRecord>,
+    development_mode: bool,
+}
+fn decode(bytes: &[u8]) -> Result<Decoded, ApiError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ApiError::Protocol)?;
     let value: toml::Value = toml::from_str(text).map_err(|_| ApiError::Protocol)?;
     let table = value.as_table().ok_or(ApiError::Protocol)?;
@@ -80,7 +89,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<Record>, ApiError> {
                 .and_then(toml::Value::as_array)
                 .is_some_and(Vec::is_empty))
     {
-        return Ok(Vec::new());
+        return Ok(Decoded {
+            hosts: Vec::new(),
+            desktops: Vec::new(),
+            development_mode: false,
+        });
     }
     if table
         .get("schema_version")
@@ -88,7 +101,17 @@ fn decode(bytes: &[u8]) -> Result<Vec<Record>, ApiError> {
         .is_some_and(|version| DOC_SCHEMA_VERSIONS.contains(&version))
     {
         let doc: Document = toml::from_str(text).map_err(|_| ApiError::Protocol)?;
-        return doc
+        if doc.desktops.is_some() && doc.schema_version != DOC_SCHEMA_DESKTOPS {
+            return Err(ApiError::Protocol);
+        }
+        let desktops = doc
+            .desktops
+            .unwrap_or_default()
+            .into_iter()
+            .map(instance_profiles::DiskDesktop::into_record)
+            .collect::<Result<Vec<_>, _>>()?;
+        instance_profiles::validate(&desktops)?;
+        let hosts = doc
             .connections
             .into_iter()
             .map(|c| {
@@ -112,40 +135,39 @@ fn decode(bytes: &[u8]) -> Result<Vec<Record>, ApiError> {
                     ciphertext: c.credential_ciphertext.unwrap_or_default(),
                 })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Decoded {
+            hosts,
+            desktops,
+            development_mode: doc.development_mode,
+        });
     }
     let legacy = crate::legacy_connections::parse(text).map_err(|_| ApiError::Protocol)?;
-    Ok(legacy
-        .connections
-        .into_iter()
-        .map(|c| Record {
-            profile: HostProfile {
-                id: c.id,
-                revision: 1,
-                name: c.name,
-                base_url: c.openab_pty_url,
-                credential_present: false,
-                metadata: Some(c.metadata),
-            },
-            ciphertext: Vec::new(),
-        })
-        .collect())
+    Ok(Decoded {
+        hosts: legacy
+            .connections
+            .into_iter()
+            .map(|c| Record {
+                profile: HostProfile {
+                    id: c.id,
+                    revision: 1,
+                    name: c.name,
+                    base_url: c.openab_pty_url,
+                    credential_present: false,
+                    metadata: Some(c.metadata),
+                },
+                ciphertext: Vec::new(),
+            })
+            .collect(),
+        desktops: Vec::new(),
+        development_mode: false,
+    })
 }
-fn encode(records: &[Record], source: Option<&[u8]>) -> Result<Vec<u8>, ApiError> {
-    let original = source
-        .map(|bytes| std::str::from_utf8(bytes).map_err(|_| ApiError::Protocol))
-        .transpose()?
-        .map(toml::from_str::<Document>)
-        .transpose();
-    // Legacy schemas still migrate normally; schema 5/6 opaque data survives
-    // every save, including deleting the final Host connection.
-    let (schema_version, desktops, development_mode) = match original {
-        Ok(Some(doc)) if matches!(doc.schema_version, DOC_SCHEMA_HOSTS | DOC_SCHEMA_DESKTOPS) => {
-            (doc.schema_version, doc.desktops, doc.development_mode)
-        }
-        _ => (DOC_SCHEMA_HOSTS, None, false),
-    };
-    let connections = records
+/// One canonical serialization of the whole validated state — schema 6
+/// iff at least one desktop is stored, schema 5 otherwise.
+fn encode_state(state: &StoreState) -> Result<Vec<u8>, ApiError> {
+    let connections = state
+        .hosts
         .iter()
         .map(|r| {
             let m = r.profile.metadata.clone().unwrap_or_default();
@@ -162,9 +184,24 @@ fn encode(records: &[Record], source: Option<&[u8]>) -> Result<Vec<u8>, ApiError
             }
         })
         .collect();
+    let desktops = if state.desktops.is_empty() {
+        None
+    } else {
+        Some(
+            state
+                .desktops
+                .iter()
+                .map(instance_profiles::DiskDesktop::from_record)
+                .collect(),
+        )
+    };
     toml::to_string(&Document {
-        schema_version,
-        development_mode,
+        schema_version: if desktops.is_none() {
+            DOC_SCHEMA_HOSTS
+        } else {
+            DOC_SCHEMA_DESKTOPS
+        },
+        development_mode: state.development_mode,
         connections,
         desktops,
     })
@@ -256,86 +293,95 @@ fn check_path(path: &Path) -> Result<(), ApiError> {
     }
     Ok(())
 }
+/// Single in-memory snapshot under one lock: Host records, schema-6
+/// desktop records, the development flag and the on-disk fingerprint
+/// always move together, so readers never observe a torn state.
+#[derive(Clone)]
+struct StoreState {
+    hosts: Vec<Record>,
+    desktops: Vec<instance_profiles::DesktopRecord>,
+    development_mode: bool,
+    fingerprint: Option<Vec<u8>>,
+}
 pub struct HostStore {
     path: PathBuf,
     cipher: Arc<dyn CredentialCipher>,
-    records: Mutex<Vec<Record>>,
-    source: Mutex<Option<Vec<u8>>>,
+    state: Mutex<StoreState>,
 }
 impl HostStore {
     pub fn development_mode(&self) -> Result<bool, ApiError> {
-        let _records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
-        let Some(bytes) = read_source(&self.path)? else {
-            return Ok(false);
-        };
-        let value: toml::Value =
-            toml::from_str(std::str::from_utf8(&bytes).map_err(|_| ApiError::Protocol)?)
-                .map_err(|_| ApiError::Protocol)?;
-        match value.get("development_mode") {
-            Some(value) => value.as_bool().ok_or(ApiError::Protocol),
-            None => Ok(false),
-        }
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        Ok(state.development_mode)
     }
     pub fn set_development_mode(&self, enabled: bool) -> Result<(), ApiError> {
-        let records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
-        let source = read_source(&self.path)?;
-        let mut document: Document = toml::from_str(
-            std::str::from_utf8(&encode(&records, source.as_deref())?)
-                .map_err(|_| ApiError::Protocol)?,
-        )
-        .map_err(|_| ApiError::Protocol)?;
-        document.development_mode = enabled;
-        let bytes = toml::to_string(&document)
-            .map_err(|_| ApiError::Protocol)?
-            .into_bytes();
-        self.persist_bytes(&bytes)
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        let mut candidate = guard.clone();
+        candidate.development_mode = enabled;
+        self.save(&mut guard, candidate)
     }
+    /// Startup is fail-fast: every Host credential AND every schema-6
+    /// desktop token is decoded, validated and unsealed here, so a
+    /// corrupt catalog surfaces at load instead of at first use.
     pub fn load(path: PathBuf, cipher: Arc<dyn CredentialCipher>) -> Result<Self, ApiError> {
         if !path.is_absolute() {
             return Err(ApiError::Protocol);
         }
         let bytes = read_source(&path)?;
-        let records = match &bytes {
+        let decoded = match &bytes {
             Some(bytes) => decode(bytes)?,
-            None => Vec::new(),
+            None => Decoded {
+                hosts: Vec::new(),
+                desktops: Vec::new(),
+                development_mode: false,
+            },
         };
-        validate_records(&records)?;
-        for r in &records {
+        validate_records(&decoded.hosts)?;
+        for r in &decoded.hosts {
             if !r.ciphertext.is_empty() {
                 cipher.unseal(&r.ciphertext, &context(&r.profile))?;
+            }
+        }
+        for d in &decoded.desktops {
+            let token = cipher.unseal(
+                &d.token_ciphertext,
+                &instance_profiles::desktop_context(&d.profile),
+            )?;
+            if !token.expose().is_ascii() {
+                return Err(ApiError::Protocol);
             }
         }
         Ok(Self {
             path,
             cipher,
-            records: Mutex::new(records),
-            source: Mutex::new(fingerprint(bytes.as_deref())),
+            state: Mutex::new(StoreState {
+                hosts: decoded.hosts,
+                desktops: decoded.desktops,
+                development_mode: decoded.development_mode,
+                fingerprint: fingerprint(bytes.as_deref()),
+            }),
         })
     }
-    fn ensure_source(&self) -> Result<(), ApiError> {
-        let current = read_source(&self.path).map_err(|_| ApiError::StateChanged)?;
-        if fingerprint(current.as_deref())
-            != *self.source.lock().map_err(|_| ApiError::StateChanged)?
-        {
+    /// `state` is the caller-held snapshot: IO/permission failures surface
+    /// as `Storage`/`Protocol`, only a fingerprint mismatch is `StateChanged`.
+    fn ensure_source(&self, state: &StoreState) -> Result<(), ApiError> {
+        let current = read_source(&self.path)?;
+        if fingerprint(current.as_deref()) != state.fingerprint {
             return Err(ApiError::StateChanged);
         }
         Ok(())
     }
     pub fn list(&self) -> Result<Vec<HostProfile>, ApiError> {
-        Ok(self
-            .records
-            .lock()
-            .map_err(|_| ApiError::StateChanged)?
-            .iter()
-            .map(|r| r.profile.clone())
-            .collect())
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        Ok(state.hosts.iter().map(|r| r.profile.clone()).collect())
     }
     pub fn snapshot(&self, id: &str) -> Result<HostSnapshot, ApiError> {
-        let guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
-        let r = guard
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        let r = state
+            .hosts
             .iter()
             .find(|r| r.profile.id == id)
             .ok_or(ApiError::StateChanged)?;
@@ -348,13 +394,9 @@ impl HostStore {
         })
     }
     pub fn is_current(&self, profile: &HostProfile) -> Result<bool, ApiError> {
-        self.ensure_source()?;
-        Ok(self
-            .records
-            .lock()
-            .map_err(|_| ApiError::StateChanged)?
-            .iter()
-            .any(|r| r.profile == *profile))
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        Ok(state.hosts.iter().any(|r| r.profile == *profile))
     }
     pub fn add(
         &self,
@@ -383,18 +425,17 @@ impl HostStore {
             credential_present: true,
             metadata: Some(metadata.unwrap_or_default()),
         };
-        let mut guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
-        if guard.len() >= MAX_HOSTS {
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        if guard.hosts.len() >= MAX_HOSTS {
             return Err(ApiError::Capacity);
         }
         let mut candidate = guard.clone();
-        candidate.push(Record {
+        candidate.hosts.push(Record {
             ciphertext: self.cipher.seal(&credential, &context(&profile))?,
             profile: profile.clone(),
         });
-        self.save(&candidate)?;
-        *guard = candidate;
+        self.save(&mut guard, candidate)?;
         Ok(profile)
     }
     /// Missing credential retains the old secret only at the same canonical origin.
@@ -423,13 +464,14 @@ impl HostStore {
         }
         validate_profile_name(&name).map_err(|_| ApiError::Protocol)?;
         let origin = canonical_origin(&base_url).map_err(|_| ApiError::Protocol)?;
-        let mut guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
         let index = guard
+            .hosts
             .iter()
             .position(|r| r.profile.id == id && r.profile.revision == revision)
             .ok_or(ApiError::StateChanged)?;
-        let old = &guard[index];
+        let old = &guard.hosts[index];
         let secret = match credential {
             Some(secret) => Some(secret),
             None if origin == old.profile.base_url => {
@@ -453,7 +495,7 @@ impl HostStore {
             metadata: metadata.or_else(|| old.profile.metadata.clone()),
         };
         let mut candidate = guard.clone();
-        candidate[index] = Record {
+        candidate.hosts[index] = Record {
             ciphertext: secret
                 .as_ref()
                 .map(|s| self.cipher.seal(s, &context(&profile)))
@@ -461,53 +503,53 @@ impl HostStore {
                 .unwrap_or_default(),
             profile: profile.clone(),
         };
-        self.save(&candidate)?;
-        *guard = candidate;
+        self.save(&mut guard, candidate)?;
         Ok(profile)
     }
     /// Local removal only; does not issue DELETE or terminate any remote PTY.
     pub fn delete(&self, id: &str, revision: u64) -> Result<(), ApiError> {
-        let mut guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
         let index = guard
+            .hosts
             .iter()
             .position(|r| r.profile.id == id && r.profile.revision == revision)
             .ok_or(ApiError::StateChanged)?;
         let mut candidate = guard.clone();
-        candidate.remove(index);
-        self.save(&candidate)?;
-        *guard = candidate;
+        candidate.hosts.remove(index);
+        self.save(&mut guard, candidate)
+    }
+    /// Validate + serialize + atomically replace, then swap the snapshot.
+    /// `guard` is the locked current state; `candidate` the full next one.
+    fn save(&self, guard: &mut StoreState, candidate: StoreState) -> Result<(), ApiError> {
+        check_path(&self.path)?;
+        self.ensure_source(guard)?;
+        validate_records(&candidate.hosts)?;
+        instance_profiles::validate(&candidate.desktops)?;
+        let bytes = encode_state(&candidate)?;
+        // persist_bytes re-checks the path and fingerprint after staging
+        // the temp file, so an external change still aborts the replace.
+        self.persist_bytes(&bytes, guard)?;
+        let mut next = candidate;
+        next.fingerprint = fingerprint(Some(&bytes));
+        *guard = next;
         Ok(())
     }
-    fn save(&self, records: &[Record]) -> Result<(), ApiError> {
-        check_path(&self.path)?;
-        self.ensure_source()?;
-        validate_records(records)?;
-        let source = read_source(&self.path)?;
-        // Recheck after reading so externally changed settings cannot be
-        // silently replaced while preserving a different file's extensions.
-        self.ensure_source()?;
-        let bytes = encode(records, source.as_deref())?;
-        self.persist_bytes(&bytes)
-    }
-    fn persist_bytes(&self, bytes: &[u8]) -> Result<(), ApiError> {
+    /// OS-level failures (permissions, missing directory, replace errors)
+    /// are `Storage`; only an external fingerprint change is `StateChanged`.
+    fn persist_bytes(&self, bytes: &[u8], state: &StoreState) -> Result<(), ApiError> {
         if bytes.len() as u64 > MAX_FILE {
             return Err(ApiError::Capacity);
         }
-        let parent = self.path.parent().ok_or(ApiError::StateChanged)?;
+        let parent = self.path.parent().ok_or(ApiError::Storage)?;
         // Caller creates a private application data directory; never change ACLs here.
-        let mut temp =
-            tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::StateChanged)?;
-        temp.write_all(bytes).map_err(|_| ApiError::StateChanged)?;
-        temp.as_file()
-            .sync_all()
-            .map_err(|_| ApiError::StateChanged)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
+        temp.write_all(bytes).map_err(|_| ApiError::Storage)?;
+        temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
         check_path(&self.path)?;
-        self.ensure_source()?;
+        self.ensure_source(state)?;
         // tempfile persist uses atomic replace (MoveFileExW on Windows), never remove-first.
-        temp.persist(&self.path)
-            .map_err(|_| ApiError::StateChanged)?;
-        *self.source.lock().map_err(|_| ApiError::StateChanged)? = fingerprint(Some(bytes));
+        temp.persist(&self.path).map_err(|_| ApiError::Storage)?;
         Ok(())
     }
 }

@@ -37,15 +37,17 @@ impl HostStore {
         if expected_ids.len() > MAX_HOSTS || ordered_ids.len() > MAX_HOSTS {
             return Err(ApiError::Capacity);
         }
-        let mut records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
+        let mut state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        let mut candidate = (*state).clone();
         if kind == ConnectionKind::Screen {
-            let desktops = self.desktop_records()?;
+            let desktops = &state.desktops;
             let ids: Vec<_> = desktops.iter().map(|r| r.profile.id.clone()).collect();
             let indexes = permutation(&ids, expected_ids, ordered_ids)?;
-            let candidate: Vec<_> = indexes.into_iter().map(|i| desktops[i].clone()).collect();
+            let reordered: Vec<_> = indexes.into_iter().map(|i| desktops[i].clone()).collect();
             if ids != ordered_ids {
-                self.save_desktop_records(&records, &candidate)?;
+                candidate.desktops = reordered;
+                self.save(&mut state, candidate)?;
             }
         } else {
             let category = if kind == ConnectionKind::Agent {
@@ -53,7 +55,8 @@ impl HostStore {
             } else {
                 Category::Host
             };
-            let positions: Vec<_> = records
+            let positions: Vec<_> = state
+                .hosts
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| {
@@ -68,16 +71,14 @@ impl HostStore {
                 .collect();
             let ids: Vec<_> = positions
                 .iter()
-                .map(|&i| records[i].profile.id.clone())
+                .map(|&i| state.hosts[i].profile.id.clone())
                 .collect();
             let indexes = permutation(&ids, expected_ids, ordered_ids)?;
-            let mut candidate = records.clone();
             for (&position, source) in positions.iter().zip(indexes) {
-                candidate[position] = records[positions[source]].clone();
+                candidate.hosts[position] = state.hosts[positions[source]].clone();
             }
             if ids != ordered_ids {
-                self.save(&candidate)?;
-                *records = candidate;
+                self.save(&mut state, candidate)?;
             }
         }
         Ok(())
