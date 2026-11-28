@@ -362,55 +362,70 @@ fn catalog_identity(path: &Path) -> PathBuf {
     };
     normalized_identity(identity, is_verbatim_path(path))
 }
-/// Case-normalized hash input for the lock directory's NAME_MAX
-/// fallback: Unicode-aware `to_lowercase` for UTF-8 names (covers
-/// folds like U+212A KELVIN SIGN -> `k`), ASCII-lowercase bytes for
-/// non-UTF-8 names. See `lock_dir_name` for why only the lock hash —
-/// never the backup hash — is normalized.
-fn lock_hash_input(name: &std::ffi::OsStr) -> Vec<u8> {
+/// Case-normalized file name for LOCK sidecar derivation:
+/// Unicode-aware `to_lowercase` for UTF-8 names (covers folds like
+/// U+212A KELVIN SIGN -> `k` and the default-ignorable removals
+/// casefold filesystems apply), ASCII-lowercase bytes for non-UTF-8
+/// unix names. Only the LOCK namespace is normalized — never the
+/// backup (`derived_name` keeps exact bytes): over-merging locks on a
+/// case-sensitive fs merely serializes saves (safe), while over-merging
+/// backups would make distinct catalogs share one snapshot (harmful).
+/// Accepted residual: case-aliased spellings of the same catalog can
+/// still produce duplicate untidy backup files on casefold fs — each
+/// holds valid pre-desktop bytes and the names differ, so nothing
+/// false-accepts.
+fn normalized_file_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     if let Some(text) = name.to_str() {
-        return text.to_lowercase().into_bytes();
+        return std::ffi::OsString::from(text.to_lowercase());
     }
-    name.as_encoded_bytes()
-        .iter()
-        .map(|b| b.to_ascii_lowercase())
-        .collect()
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::ffi::OsStringExt;
+        let lowered: Vec<u8> = name
+            .as_bytes()
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+        std::ffi::OsString::from_vec(lowered)
+    }
+    #[cfg(not(unix))]
+    {
+        // Non-UTF-8 names outside unix (Windows WTF-8 with unpaired
+        // surrogates) cannot be safely rebuilt into an OsString; keep
+        // the verbatim name — an exotic residual where the hash input
+        // stays case-sensitive.
+        name.to_os_string()
+    }
 }
 /// Per-catalog sidecar directory name from a (canonical) file name:
-/// the name verbatim plus `.art-term-lock` (`connections.toml` ->
-/// `connections.toml.art-term-lock/`). A directory path cannot be
-/// atomically replaced by a catalog file save the way a flat sidecar
-/// file could, so no catalog filename can impersonate the lock — and
-/// `check_path` reserves the `.art-term-lock` suffix for catalog
-/// paths entirely. Overlong names fall back to
-/// `<truncated>-<sha256-16>.art-term-lock`; the hash is computed on
-/// the canonical file name so aliases still converge.
+/// the case-normalized name plus `.art-term-lock` (`connections.toml`
+/// -> `connections.toml.art-term-lock/`). Normalizing BEFORE measuring
+/// length, truncating and hashing makes every case/length alias of the
+/// same catalog converge on ONE lock dir — `aaa…k` (255B) and
+/// `aaa…K`-fold variants can no longer split into flat vs hashed
+/// sidecars. A directory path cannot be atomically replaced by a
+/// catalog file save the way a flat sidecar file could, so no catalog
+/// filename can impersonate the lock — and `check_path` reserves the
+/// `.art-term-lock` suffix for catalog paths entirely. Overlong names
+/// fall back to `<truncated>-<sha256-16>.art-term-lock` computed on the
+/// NORMALIZED name so the hash and the visible prefix agree.
 fn lock_dir_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
     const MAX_NAME: usize = 255;
     const SUFFIX: &str = ".art-term-lock";
-    let mut name = file_name.to_os_string();
+    let normalized = normalized_file_name(file_name);
+    let mut name = normalized.clone();
     name.push(SUFFIX);
     if name.len() <= MAX_NAME {
         return name;
     }
     use sha2::{Digest, Sha256};
-    // The HASH input is case-normalized: on casefold filesystems
-    // (ext4 casefold dirs, Windows case-insensitive volumes)
-    // `realpath`/`canonicalize` preserves the caller's spelling, so
-    // `FOO…`/`foo…` spellings of the SAME >255-byte catalog would hash
-    // differently and derive different lock dirs — breaking
-    // serialization. Over-merging distinct catalogs' locks on a
-    // case-SENSITIVE fs is safe: it only serializes their saves. The
-    // NON-hashed branch deliberately keeps the verbatim name — there
-    // the filesystem itself resolves case aliases, and on a
-    // case-sensitive fs `Foo…`/`foo…` are genuinely different catalogs
-    // that must not share a lock dir.
-    let digest = Sha256::digest(lock_hash_input(file_name));
+    let digest = Sha256::digest(normalized.as_encoded_bytes());
     let hash = digest[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let lossy = file_name.to_string_lossy();
+    let lossy = normalized.to_string_lossy();
     let budget = MAX_NAME - SUFFIX.len() - 1 - hash.len();
     let mut end = 0;
     for (i, c) in lossy.char_indices() {
@@ -622,23 +637,27 @@ fn context(profile: &HostProfile) -> CredentialContext {
 /// `x.art-term-lock`). Non-UTF-8 names are compared on raw bytes —
 /// the ASCII suffix has no defined casefold there.
 ///
-/// The compare is Unicode-aware, not just ASCII: `.art-term-locK`
-/// (U+212A KELVIN SIGN) casefolds to `k` on ext4 casefold dirs and
-/// resolves into the reserved directory, but `eq_ignore_ascii_case`
-/// would pass it. UTF-8-decodable components are compared via
-/// `char::to_lowercase`, which covers the common single-char folds
-/// (Kelvin sign, long s, etc.). Residual: exotic folds that
-/// `to_lowercase` does not map onto our exact ASCII suffix cannot
-/// produce `.art-term-lock` anyway — any character that casefolds TO
-/// an ASCII letter lowercases to that letter, so the suffix check
-/// remains sound for every fold the filesystem might apply. Non-UTF-8
-/// components fall back to ASCII-insensitive byte compare (their
-/// non-ASCII bytes have no defined casefold in our namespace).
+/// The compare goes further than `to_lowercase`: after lowercasing,
+/// only ASCII chars are RETAINED before the suffix test. ext4
+/// casefold also REMOVES default-ignorable code points (ZWJ/ZWNJ,
+/// soft hyphen, etc.), so `.art-term-loc<ZWJ>k` resolves into the
+/// reserved directory while any plain lowercase compare would pass it.
+/// Stripping non-ASCII after `to_lowercase` catches both the Kelvin
+/// fold and ignorable-removal folds in one step. False positives —
+/// rejecting names that merely look like the suffix once non-ASCII is
+/// stripped — are harmless conservative rejects inside a private
+/// config directory. Non-UTF-8 components fall back to
+/// ASCII-insensitive byte compare.
 fn is_lock_component(name: &std::ffi::OsStr) -> bool {
     const SUFFIX: &str = ".art-term-lock";
     let normalized = normalized_component(name);
     if let Some(text) = normalized.to_str() {
-        return text.to_lowercase().ends_with(SUFFIX);
+        let folded: String = text
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii())
+            .collect();
+        return folded.ends_with(SUFFIX);
     }
     let bytes = normalized.as_encoded_bytes();
     bytes.len() >= SUFFIX.len()
@@ -1053,8 +1072,8 @@ impl HostStore {
         // `persist_noclobber` atomically publishes the destination
         // without overwriting an existing file, per-platform (MoveFileEx
         // semantics on Windows; rename/hardlink primitives on unix —
-        // tempfile may leave a temp-name residue it cleans up). It
-        // never does remove-first on any platform.
+        // tempfile may leave a temp-name residue on the hardlink
+        // fallback). It never does remove-first on any platform.
         if state.fingerprint.is_none() {
             match temp.persist_noclobber(&self.path) {
                 Ok(_) => Ok(()),

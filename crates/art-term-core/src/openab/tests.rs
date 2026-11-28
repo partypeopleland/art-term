@@ -2664,11 +2664,13 @@ fn custom_catalog_name_gets_its_own_backup_and_lock() {
 #[test]
 fn backup_path_maps_catalog_names_without_lossy_collisions() {
     // backup_path = flat <stem>.pre-desktops<.ext> sibling under the
-    // canonical parent. A real tempdir keeps the parent canonicalizable
-    // on every platform (the `/d` spelling used before is unix-only).
+    // canonical parent. Inputs use the ORDINARY tempdir path (not its
+    // canonicalize() result, which is verbatim \\?\ on Windows and
+    // would skip Win32 normalization); expectations use the canonical
+    // base because catalog_identity canonicalizes the parent.
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
-    let map = |name: &str| super::profiles::backup_path(&base.join(name));
+    let map = |name: &str| super::profiles::backup_path(&dir.path().join(name));
     assert_eq!(
         map("connections.toml"),
         base.join("connections.pre-desktops.toml")
@@ -2676,8 +2678,8 @@ fn backup_path_maps_catalog_names_without_lossy_collisions() {
     assert_eq!(map("custom.toml"), base.join("custom.pre-desktops.toml"));
     assert_eq!(map("foo"), base.join("foo.pre-desktops"));
     // Trailing-dot catalogs: the empty extension keeps its separator on
-    // unix; Win32 normalization trims it on Windows so `name.` derives
-    // `name`'s backup — the two spellings cannot coexist there anyway.
+    // unix. Win32 normalization trims the dot first, so `name.` -> `name`
+    // and `a.b.` -> `a.b` (stem `a`, ext `b`) on Windows.
     #[cfg(unix)]
     {
         assert_eq!(map("name."), base.join("name.pre-desktops."));
@@ -2686,7 +2688,14 @@ fn backup_path_maps_catalog_names_without_lossy_collisions() {
     #[cfg(windows)]
     {
         assert_eq!(map("name."), base.join("name.pre-desktops"));
-        assert_eq!(map("a.b."), base.join("a.b.pre-desktops"));
+        assert_eq!(map("a.b."), base.join("a.pre-desktops.b"));
+        // A verbatim \\?\ input preserves the trailing dot literally —
+        // it is a genuinely different file, so no normalization.
+        let verbatim = base.join("trail.");
+        assert_eq!(
+            super::profiles::backup_path(&verbatim),
+            base.join("trail.pre-desktops.")
+        );
     }
     assert_eq!(
         map("archive.tar.gz"),
