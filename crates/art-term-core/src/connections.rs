@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// Whole-file byte bound from the schema contract.
-pub const SOURCE_MAX_BYTES: usize = 1024 * 1024;
+const SOURCE_MAX_BYTES: usize = 1024 * 1024;
 const ENDPOINTS_MAX: usize = 32;
 const RUNTIME_AGENTS_MAX: usize = 64;
 const HOST_KEY_LINE_MAX: usize = 1024;
@@ -77,6 +77,15 @@ pub enum Category {
     Host,
     Agent,
 }
+/// Frozen desktop transport for a runtime origin. The only supported
+/// route is the runtime Host's own authenticated `runtime-mcp` admin
+/// API — there is deliberately no SSH fallback. Unknown wire values
+/// are rejected at the deserialization boundary.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DesktopTransport {
+    #[serde(rename = "runtime-mcp")]
+    RuntimeMcp,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionMetadata {
@@ -84,7 +93,7 @@ pub struct ConnectionMetadata {
     pub display_name: Option<String>,
     pub category: Category,
     #[serde(default)]
-    pub desktop_transport: Option<String>,
+    pub desktop_transport: Option<DesktopTransport>,
     #[serde(default)]
     pub coding_cli: Option<CodingCli>,
 }
@@ -113,12 +122,6 @@ impl ConnectionMetadata {
                 "invalid display name"
             );
         }
-        ensure!(
-            self.desktop_transport
-                .as_deref()
-                .is_none_or(|v| v == "runtime-mcp"),
-            "unsupported desktop transport"
-        );
         if let Some(cli) = &self.coding_cli {
             cli.validate()?;
         }
@@ -139,10 +142,10 @@ pub struct Connections {
     pub migration_warnings: Vec<String>,
 }
 impl Connections {
-    pub fn connection(&self, canonical_origin: &str) -> Option<&Connection> {
+    pub fn connection(&self, openab_pty_url: &str) -> Option<&Connection> {
         self.connections
             .iter()
-            .find(|c| c.openab_pty_url == canonical_origin)
+            .find(|c| c.openab_pty_url == openab_pty_url)
     }
 }
 
@@ -172,7 +175,7 @@ struct RawConnection {
     name: String,
     openab_pty_url: String,
     category: Category,
-    desktop_transport: Option<String>,
+    desktop_transport: Option<DesktopTransport>,
     coding_cli: Option<CodingCli>,
 }
 // Migration-only shape; never used by runtime routing.
@@ -187,7 +190,10 @@ struct Endpoint {
 struct RawEndpoint {
     id: String,
     host: Option<String>,
-    port: Option<u16>,
+    /// Bounded migration input — accepted for schema compatibility but
+    /// never used to compose a terminal command in this build.
+    #[serde(rename = "port")]
+    _port: Option<u16>,
     username: Option<String>,
     network: Option<String>,
     expected_host_key_algorithm: Option<String>,
@@ -401,7 +407,6 @@ fn finish(
                 "legacy endpoint field exceeds bounds"
             );
         }
-        let _ = ep.port;
         if let Some(provider) = &ep.desktop_provider {
             ensure!(provider == "art-term-hands", "unsupported desktop_provider");
         }
@@ -479,14 +484,16 @@ fn finish(
         // `runtime-mcp` selects the runtime Host's own authenticated
         // desktop admin API — never an SSH route, and it can never be
         // combined with a legacy `desktop_endpoint` (one origin, one
-        // frozen route). Any other value is a hard parse error.
+        // frozen route). Any other value is a hard parse error. The
+        // field stays a raw string here so an unknown value reaches
+        // this check instead of failing generic deserialization.
         let desktop_transport = match a.desktop_transport.as_deref() {
             Some("runtime-mcp") => {
                 ensure!(
                     desktop_endpoint.is_none(),
                     "runtime agent desktop_transport is mutually exclusive with desktop_endpoint"
                 );
-                Some("runtime-mcp".to_owned())
+                Some(DesktopTransport::RuntimeMcp)
             }
             Some(_) => bail!("unsupported runtime agent desktop_transport"),
             None => None,
@@ -502,7 +509,7 @@ fn finish(
                 display_name: None,
                 category: Category::Agent,
                 desktop_transport: desktop_transport
-                    .or_else(|| desktop_endpoint.map(|_| "runtime-mcp".to_owned())),
+                    .or(desktop_endpoint.map(|_| DesktopTransport::RuntimeMcp)),
                 coding_cli: legacy_cli(a.coding_cli),
             },
         });
@@ -520,7 +527,7 @@ fn finish(
                 metadata: ConnectionMetadata {
                     display_name: None,
                     category: Category::Host,
-                    desktop_transport: Some("runtime-mcp".into()),
+                    desktop_transport: Some(DesktopTransport::RuntimeMcp),
                     coding_cli: legacy_cli(ep.coding_cli),
                 },
             })
@@ -581,6 +588,10 @@ coding_cli = { id = "another", name = "Another CLI", command = "another-cli", ar
             UNIFIED.replace("https://agent.test/", "https://example.test/"),
             UNIFIED.replace(r#"id = "agent""#, r#"id = "workstation""#),
             UNIFIED.replace(r#"category = "host""#, r#"category = "computer""#),
+            UNIFIED.replace(
+                r#"desktop_transport = "runtime-mcp""#,
+                r#"desktop_transport = "ssh""#,
+            ),
             UNIFIED.replace(r#"command = "assistant""#, r#"command = "bad\ncommand""#),
             UNIFIED.replace("args = []", r#"args = ["bad\rarg"]"#),
             UNIFIED.replace(
@@ -674,11 +685,8 @@ coding_cli = "codex"
         let source = format!("{}\n[[runtime_agents]]\nid = \"desk\"\nname = \"Desk\"\ntool = \"codex\"\norigin = \"https://other.example.invalid/\"\ndesktop_endpoint = \"nuc\"\ncoding_cli = \"codex\"\n", ENDPOINT_CONTRACT.replace("runtime_agents = []\n", "").replace("runtime_origin = \"https://runtime.nuc.example.invalid/\"\n", ""));
         let migrated = parse(&source).unwrap();
         assert_eq!(
-            migrated.connections[0]
-                .metadata
-                .desktop_transport
-                .as_deref(),
-            Some("runtime-mcp")
+            migrated.connections[0].metadata.desktop_transport,
+            Some(DesktopTransport::RuntimeMcp)
         );
         assert_eq!(
             migrated.connections[0]
@@ -726,8 +734,8 @@ coding_cli = "codex"
         assert_eq!(nuc.id, "nuc-agent");
         assert_eq!(nuc.openab_pty_url, "https://runtime.nuc.example.invalid/");
         assert_eq!(
-            nuc.metadata.desktop_transport.as_deref(),
-            Some("runtime-mcp")
+            nuc.metadata.desktop_transport,
+            Some(DesktopTransport::RuntimeMcp)
         );
         assert_eq!(
             nuc.metadata.coding_cli.as_ref().map(|c| c.id.as_str()),

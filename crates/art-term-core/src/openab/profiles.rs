@@ -69,7 +69,7 @@ struct DiskConnection {
     openab_pty_url: String,
     category: crate::connections::Category,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    desktop_transport: Option<String>,
+    desktop_transport: Option<crate::connections::DesktopTransport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coding_cli: Option<crate::connections::CodingCli>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
