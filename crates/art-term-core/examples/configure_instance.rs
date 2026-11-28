@@ -2,12 +2,14 @@
 #[cfg(all(debug_assertions, feature = "openab-fixture"))]
 #[tokio::main]
 async fn main() {
-    use art_term_core::openab::{
-        api::AdminClient,
-        profiles::{HostProfile, HostSnapshot},
-        screenshot::{self, ShellOwnership},
+    use art_term_core::{
+        openab::{
+            api::AdminClient,
+            profiles::{HostProfile, HostSnapshot},
+            screenshot::{self, ShellOwnership},
+            session::SessionHandle,
+        },
         secret::Secret,
-        session::SessionHandle,
     };
     use std::{
         io::Read,

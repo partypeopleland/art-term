@@ -1,9 +1,7 @@
 use super::*;
-use crate::connections::DesktopTransport;
-use crate::openab::{
-    profiles::{ExportSelection, HostStore, ImportAction, ImportSelection},
-    secret::{CredentialCipher, CredentialContext},
-};
+use crate::model::DesktopTransport;
+use crate::openab::profiles::{ExportSelection, HostStore, ImportAction, ImportSelection};
+use crate::secret::{CredentialCipher, CredentialContext, SecretError};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -216,21 +214,23 @@ struct Cipher {
     fail_at: AtomicUsize,
 }
 impl CredentialCipher for Cipher {
-    fn seal(&self, s: &Secret, c: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+    fn seal(&self, s: &Secret, c: &CredentialContext) -> Result<Vec<u8>, SecretError> {
         let count = self.seals.fetch_add(1, Ordering::SeqCst) + 1;
         if count == self.fail_at.load(Ordering::SeqCst) {
-            return Err(ApiError::Storage);
+            return Err(SecretError::Storage);
         }
         let mut b = c.authenticated_bytes();
         b.push(0);
         b.extend_from_slice(s.expose().as_bytes());
         Ok(b)
     }
-    fn unseal(&self, b: &[u8], c: &CredentialContext) -> Result<Secret, ApiError> {
+    fn unseal(&self, b: &[u8], c: &CredentialContext) -> Result<Secret, SecretError> {
         let mut prefix = c.authenticated_bytes();
         prefix.push(0);
-        let b = b.strip_prefix(prefix.as_slice()).ok_or(ApiError::Auth)?;
-        Secret::new(String::from_utf8(b.to_vec()).map_err(|_| ApiError::Auth)?)
+        let b = b
+            .strip_prefix(prefix.as_slice())
+            .ok_or(SecretError::Storage)?;
+        Secret::new(String::from_utf8(b.to_vec()).map_err(|_| SecretError::Storage)?)
     }
 }
 fn choices(
@@ -503,11 +503,11 @@ fn mixed_batch_metadata_none_and_existing_file_save_failure() {
 fn public_export_never_unseals_and_omits_stored_metadata() {
     struct NoUnseal;
     impl CredentialCipher for NoUnseal {
-        fn seal(&self, _: &Secret, _: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+        fn seal(&self, _: &Secret, _: &CredentialContext) -> Result<Vec<u8>, SecretError> {
             Ok(vec![1])
         }
-        fn unseal(&self, _: &[u8], _: &CredentialContext) -> Result<Secret, ApiError> {
-            Err(ApiError::Auth)
+        fn unseal(&self, _: &[u8], _: &CredentialContext) -> Result<Secret, SecretError> {
+            Err(SecretError::Storage)
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -656,15 +656,15 @@ impl ProbeCipher {
     }
 }
 impl CredentialCipher for ProbeCipher {
-    fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+    fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, SecretError> {
         let mut result = vec![self.key];
         result.extend(self.inner.seal(secret, context)?);
         Ok(result)
     }
-    fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, ApiError> {
+    fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, SecretError> {
         self.unseals.fetch_add(1, Ordering::SeqCst);
         if bytes.first() != Some(&self.key) {
-            return Err(ApiError::Auth);
+            return Err(SecretError::Storage);
         }
         self.inner.unseal(&bytes[1..], context)
     }

@@ -2,22 +2,19 @@ use art_term_core::instance_restore;
 
 use art_term_core::{
     instance_mcp::DesktopProfile,
-    openab::{
-        api::ApiError,
-        profiles::{ExportSelection, HostStore, ImportAction, ImportSelection, TransferKind},
-        secret::{CredentialCipher, CredentialContext, Secret},
-    },
+    openab::profiles::{ExportSelection, HostStore, ImportAction, ImportSelection, TransferKind},
+    secret::{CredentialCipher, CredentialContext, Secret, SecretError},
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 struct Cipher;
 impl CredentialCipher for Cipher {
-    fn seal(&self, secret: &Secret, _: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+    fn seal(&self, secret: &Secret, _: &CredentialContext) -> Result<Vec<u8>, SecretError> {
         Ok(secret.expose().as_bytes().to_vec())
     }
-    fn unseal(&self, bytes: &[u8], _: &CredentialContext) -> Result<Secret, ApiError> {
-        Secret::new(String::from_utf8(bytes.to_vec()).map_err(|_| ApiError::Storage)?)
+    fn unseal(&self, bytes: &[u8], _: &CredentialContext) -> Result<Secret, SecretError> {
+        Secret::new(String::from_utf8(bytes.to_vec()).map_err(|_| SecretError::Storage)?)
     }
 }
 fn profile(id: &str, revision: u64, url: &str) -> DesktopProfile {

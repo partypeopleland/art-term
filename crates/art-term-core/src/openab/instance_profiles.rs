@@ -1,23 +1,66 @@
 //! Standalone encrypted desktop catalog. Host-only operations keep the opaque
 //! desktop extension byte-for-value, including data from a newer app version.
 use super::{
-    check_path, encode, read_source, validate_name, validate_records, Document, HostStore, Record,
+    check_path, encode, read_source, validate_records, Document, HostStore, Record,
     DOC_SCHEMA_DESKTOPS, DOC_SCHEMA_HOSTS, MAX_FILE,
 };
+use crate::openab::api::ApiError;
 use crate::{
-    instance_mcp::{DesktopProfile, DesktopSnapshot},
-    openab::{
-        api::ApiError,
-        secret::{CredentialContext, Secret},
-    },
+    model::{validate_profile_name, DesktopProfile, DesktopSnapshot},
+    secret::{CredentialContext, Secret},
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write};
 
+/// Private disk DTO for one schema-6 `desktops` entry. Writes use the
+/// canonical snake_case `mcp_url`; schema-6 files written by earlier
+/// builds used camelCase `mcpUrl` / `tokenPresent`, which stay readable
+/// through serde aliases without leaking into new writes.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct DiskDesktop {
+    pub id: String,
+    pub revision: u64,
+    pub name: String,
+    #[serde(rename = "mcp_url", alias = "mcpUrl")]
+    pub mcp_url: String,
+    /// Read-only carrier for the schema-6 camelCase `tokenPresent`;
+    /// a stored desktop always has a sealed token, so `false` is
+    /// rejected. The snake_case `token_present` key is not part of the
+    /// disk contract and fails `deny_unknown_fields`.
+    #[serde(rename = "tokenPresent", default, skip_serializing)]
+    pub legacy_token_present: Option<bool>,
+    pub token_ciphertext: Vec<u8>,
+}
+impl DiskDesktop {
+    fn into_record(self) -> Result<DesktopRecord, ApiError> {
+        if self.legacy_token_present == Some(false) {
+            return Err(ApiError::Protocol);
+        }
+        Ok(DesktopRecord {
+            profile: DesktopProfile {
+                id: self.id,
+                revision: self.revision,
+                name: self.name,
+                mcp_url: self.mcp_url,
+                token_present: self.legacy_token_present.unwrap_or(true),
+            },
+            token_ciphertext: self.token_ciphertext,
+        })
+    }
+    fn from_record(record: &DesktopRecord) -> Self {
+        Self {
+            id: record.profile.id.clone(),
+            revision: record.profile.revision,
+            name: record.profile.name.clone(),
+            mcp_url: record.profile.mcp_url.clone(),
+            legacy_token_present: None,
+            token_ciphertext: record.token_ciphertext.clone(),
+        }
+    }
+}
+#[derive(Clone)]
 pub(super) struct DesktopRecord {
-    #[serde(flatten)]
     pub(super) profile: DesktopProfile,
     pub(super) token_ciphertext: Vec<u8>,
 }
@@ -36,14 +79,18 @@ fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     let mut ids = std::collections::HashSet::new();
     for item in items {
         let p = &item.profile;
-        validate_name(&p.name)?;
+        validate_profile_name(&p.name).map_err(|_| ApiError::Protocol)?;
+        // Parse-only UUID check — non-canonical spellings (e.g. uppercase)
+        // are part of the credential AAD and stay readable; strict
+        // canonical enforcement is scheduled for a later phase.
         if uuid::Uuid::parse_str(&p.id).is_err()
             || !ids.insert(&p.id)
             || p.revision == 0
             || !p.token_present
             || item.token_ciphertext.is_empty()
             || item.token_ciphertext.len() > 32768
-            || crate::instance_mcp::canonical_url(&p.mcp_url)? != p.mcp_url
+            || crate::model::canonical_mcp_url(&p.mcp_url).map_err(|_| ApiError::Protocol)?
+                != p.mcp_url
         {
             return Err(ApiError::Protocol);
         }
@@ -69,7 +116,11 @@ impl HostStore {
         {
             return Err(ApiError::Protocol);
         }
-        let records: Vec<DesktopRecord> = raw.clone().try_into().map_err(|_| ApiError::Protocol)?;
+        let disks: Vec<DiskDesktop> = raw.clone().try_into().map_err(|_| ApiError::Protocol)?;
+        let records = disks
+            .into_iter()
+            .map(DiskDesktop::into_record)
+            .collect::<Result<Vec<_>, _>>()?;
         validate(&records)?;
         Ok(records)
     }
@@ -107,8 +158,8 @@ impl HostStore {
         url: String,
         token: Option<Secret>,
     ) -> Result<DesktopProfile, ApiError> {
-        validate_name(&name)?;
-        let url = crate::instance_mcp::canonical_url(&url)?;
+        validate_profile_name(&name).map_err(|_| ApiError::Protocol)?;
+        let url = crate::model::canonical_mcp_url(&url).map_err(|_| ApiError::Protocol)?;
         let records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
         let mut desktops = self.desktop_records()?;
         let index = match (id, expected_revision) {
@@ -209,9 +260,11 @@ impl HostStore {
             Some(
                 desktops
                     .iter()
-                    .map(toml::Value::try_from)
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| ApiError::Protocol)?,
+                    .map(|record| {
+                        toml::Value::try_from(DiskDesktop::from_record(record))
+                            .map_err(|_| ApiError::Protocol)
+                    })
+                    .collect::<Result<_, _>>()?,
             )
         };
         let bytes = toml::to_string(&document)
@@ -255,5 +308,63 @@ impl HostStore {
             Err(_) => return Err(ApiError::Storage),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "3f6b1c2e-8a4d-4e5f-9b7c-0d1e2f3a4b5c";
+
+    #[test]
+    fn disk_desktop_reads_schema6_camel_case_and_rejects_false_token() {
+        // A schema-6 file written by an earlier build used camelCase keys.
+        let legacy: DiskDesktop = toml::from_str(&format!(
+            "id = \"{ID}\"\nrevision = 3\nname = \"Desk\"\nmcpUrl = \"https://desk.example/mcp\"\ntokenPresent = true\ntoken_ciphertext = [1, 2, 3]"
+        ))
+        .unwrap();
+        let record = legacy.into_record().unwrap();
+        assert_eq!(record.profile.mcp_url, "https://desk.example/mcp");
+        assert!(record.profile.token_present);
+
+        // Legacy camelCase `tokenPresent = false` stays rejected.
+        let disk: DiskDesktop = toml::from_str(&format!(
+            "id = \"{ID}\"\nrevision = 1\nname = \"D\"\nmcpUrl = \"https://d.example/mcp\"\ntokenPresent = false\ntoken_ciphertext = [1]"
+        ))
+        .unwrap();
+        assert!(disk.into_record().is_err());
+
+        // snake_case `token_present` was never a disk field — the strict
+        // DTO rejects it whether true or false.
+        for value in ["true", "false"] {
+            let source = format!(
+                "id = \"{ID}\"\nrevision = 1\nname = \"D\"\nmcp_url = \"https://d.example/mcp\"\ntoken_present = {value}\ntoken_ciphertext = [1]"
+            );
+            assert!(toml::from_str::<DiskDesktop>(&source).is_err());
+        }
+    }
+
+    #[test]
+    fn disk_desktop_writes_canonical_snake_case_without_token_flags() {
+        let record = DesktopRecord {
+            profile: DesktopProfile {
+                id: ID.into(),
+                revision: 2,
+                name: "Desk".into(),
+                mcp_url: "https://desk.example/mcp".into(),
+                token_present: true,
+            },
+            token_ciphertext: vec![9],
+        };
+        let value = toml::Value::try_from(DiskDesktop::from_record(&record)).unwrap();
+        let table = value.as_table().unwrap();
+        assert!(table.contains_key("mcp_url"));
+        assert!(!table.contains_key("mcpUrl"));
+        assert!(!table.contains_key("token_present"));
+        assert!(!table.contains_key("tokenPresent"));
+        // Round-trip through the written form stays valid.
+        let disk: DiskDesktop = toml::Value::try_into(value).unwrap();
+        assert!(disk.into_record().is_ok());
     }
 }

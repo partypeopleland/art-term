@@ -46,8 +46,7 @@ impl RuntimeSessions {
                 .into(),
             });
         }
-        conn.desktop_route
-            .context("此 Runtime Shell 沒有映射的共享桌面")?;
+        anyhow::ensure!(conn.desktop_route, "此 Runtime Shell 沒有映射的共享桌面");
         if enabled {
             let state = preview.native_status(hosts, &conn).await?;
             conn.desktop_enabled.store(true, Ordering::SeqCst);
@@ -92,8 +91,7 @@ impl RuntimeSessions {
         if has_direct_selection {
             return Self::instance_screenshot(hosts, &conn).await;
         }
-        conn.desktop_route
-            .context("此 Runtime Shell 沒有映射的共享桌面")?;
+        anyhow::ensure!(conn.desktop_route, "此 Runtime Shell 沒有映射的共享桌面");
         let shot = preview.native_screenshot(hosts, &conn).await?;
         anyhow::ensure!(
             !conn.closed.load(Ordering::SeqCst) && conn.desktop_enabled.load(Ordering::SeqCst),

@@ -1,10 +1,7 @@
 //! Current-user Windows protection for operator credentials.
 //! The app exposes no decrypt/readback command to its WebView.
 
-use art_term_core::openab::{
-    api::ApiError,
-    secret::{CredentialCipher, CredentialContext, Secret},
-};
+use art_term_core::secret::{CredentialCipher, CredentialContext, Secret, SecretError};
 use std::{
     ffi::c_void,
     ptr,
@@ -62,9 +59,9 @@ impl Drop for ProtectedAllocation {
     }
 }
 impl ProtectedAllocation {
-    fn bytes(&self) -> Result<&[u8], ApiError> {
+    fn bytes(&self) -> Result<&[u8], SecretError> {
         if self.0.data.is_null() || self.0.size == 0 || self.0.size > 65536 {
-            return Err(ApiError::Storage);
+            return Err(SecretError::Storage);
         }
         // SAFETY: DPAPI owns a valid allocation until this guard is dropped.
         Ok(unsafe { std::slice::from_raw_parts(self.0.data, self.0.size as usize) })
@@ -75,9 +72,9 @@ fn crypt(
     bytes: &[u8],
     context: &CredentialContext,
     protect: bool,
-) -> Result<ProtectedAllocation, ApiError> {
+) -> Result<ProtectedAllocation, SecretError> {
     if bytes.is_empty() || bytes.len() > 65536 {
-        return Err(ApiError::Storage);
+        return Err(SecretError::Storage);
     }
     let entropy_bytes = context.authenticated_bytes();
     let input = DataBlob {
@@ -120,28 +117,29 @@ fn crypt(
         }
     };
     if ok == 0 {
-        return Err(ApiError::Storage);
+        return Err(SecretError::Storage);
     }
     Ok(output)
 }
 
 pub struct WindowsCredentialCipher;
 impl CredentialCipher for WindowsCredentialCipher {
-    fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+    fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, SecretError> {
         let protected = crypt(secret.expose().as_bytes(), context, true)?;
         Ok(protected.bytes()?.to_vec())
     }
 
-    fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, ApiError> {
+    fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, SecretError> {
         let plain = crypt(bytes, context, false)?;
-        let text = std::str::from_utf8(plain.bytes()?).map_err(|_| ApiError::Storage)?;
-        Secret::new(text.to_owned()).map_err(|_| ApiError::Storage)
+        let text = std::str::from_utf8(plain.bytes()?).map_err(|_| SecretError::Storage)?;
+        Secret::new(text.to_owned()).map_err(|_| SecretError::Storage)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use art_term_core::model::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
 
     fn context() -> CredentialContext {
         CredentialContext {
@@ -193,10 +191,7 @@ mod tests {
 
     #[test]
     fn native_host_store_reload_edit_delete_and_corruption() {
-        use art_term_core::{
-            connections::{Category, CodingCli, ConnectionMetadata, DesktopTransport},
-            openab::profiles::HostStore,
-        };
+        use art_term_core::openab::profiles::HostStore;
         use std::{
             fs,
             path::Path,

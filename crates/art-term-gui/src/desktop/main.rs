@@ -8,39 +8,36 @@ mod dpapi;
 #[path = "../shared/instance_desktops.rs"]
 mod instance_desktops;
 use art_term_core::instance_restore;
-#[path = "../shared/runtime_bootstrap.rs"]
-mod runtime_bootstrap;
 #[path = "../shared/runtime_hosts.rs"]
 mod runtime_hosts;
 #[path = "../shared/runtime_sessions.rs"]
 mod runtime_sessions;
 #[path = "../shared/runtime_transfer.rs"]
 mod runtime_transfer;
-#[path = "../shared/voice_dto.rs"]
-mod voice_dto;
-#[cfg_attr(not(windows), allow(dead_code))]
-#[path = "../shared/voice_text.rs"]
-mod voice_text;
+#[path = "../shared/session_io.rs"]
+mod session_io;
 #[cfg(windows)]
 #[path = "../platform/windows/voice.rs"]
 mod voice;
 #[cfg(not(windows))]
 #[path = "../shared/voice_stub.rs"]
 mod voice;
-use art_term_core::connections::Connections;
+#[path = "../shared/voice_dto.rs"]
+mod voice_dto;
+#[cfg_attr(not(windows), allow(dead_code))]
+#[path = "../shared/voice_text.rs"]
+mod voice_text;
 use runtime_hosts::{
     gui_runtime_delete_host, gui_runtime_hosts, gui_runtime_reorder_connections,
     gui_runtime_save_host, gui_runtime_test_host,
 };
 use runtime_sessions::{
     gui_runtime_ack, gui_runtime_create_history_session, gui_runtime_create_session,
-    gui_runtime_delete_session,
-    gui_runtime_history, gui_runtime_recover, gui_runtime_sessions, GuiOutput, RuntimePreview,
-    RuntimeSessions, SessionFailure,
+    gui_runtime_delete_session, gui_runtime_history, gui_runtime_recover, gui_runtime_sessions,
+    GuiOutput, RuntimePreview, RuntimeSessions, SessionFailure,
 };
 
-use art_term_core::runtime_preview::RuntimeMapping;
-use art_term_core::session_io::{DesktopStateDto, ScreenshotDto, SessionDto};
+use crate::session_io::{DesktopStateDto, ScreenshotDto, SessionDto};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -189,30 +186,10 @@ async fn gui_screenshot(
         .map_err(error)
 }
 
-/// Windows native Runtime preview mapping.
-struct NativePreview {
-    connections: Option<Connections>,
-}
-impl RuntimePreview for NativePreview {
-    fn mapped<'a>(
-        &'a self,
-        canonical_origin: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<Option<RuntimeMapping>>> + Send + 'a>,
-    > {
-        let origin = canonical_origin.to_owned();
-        Box::pin(async move {
-            // Canonicalize defensively; an un-canonical origin maps to nothing.
-            let Ok(canonical) = art_term_core::openab::profiles::canonical_origin(&origin) else {
-                return Ok(None);
-            };
-            Ok(self
-                .connections
-                .as_ref()
-                .and_then(|c| art_term_core::runtime_preview::mapping_for(c, &canonical)))
-        })
-    }
-}
+/// Windows native Runtime preview bridge. The runtime-mcp route comes
+/// only from the persisted Host metadata — there is no catalog fallback.
+struct NativePreview;
+impl RuntimePreview for NativePreview {}
 
 fn initialize() -> anyhow::Result<std::path::PathBuf> {
     let mut config = None;
@@ -306,22 +283,18 @@ async fn gui_update_check(app: tauri::AppHandle) -> Reply<UpdateCheckDto> {
         })
         .await
     {
-        Ok(art_term_core::release::UpdateStatus::Available { latest, .. }) => {
-            Ok(UpdateCheckDto {
-                current,
-                latest: latest.to_string(),
-                available: true,
-                message: String::new(),
-            })
-        }
-        Ok(art_term_core::release::UpdateStatus::UpToDate { latest, .. }) => {
-            Ok(UpdateCheckDto {
-                current: current.clone(),
-                latest: latest.to_string(),
-                available: false,
-                message: "已是最新版本".into(),
-            })
-        }
+        Ok(art_term_core::release::UpdateStatus::Available { latest, .. }) => Ok(UpdateCheckDto {
+            current,
+            latest: latest.to_string(),
+            available: true,
+            message: String::new(),
+        }),
+        Ok(art_term_core::release::UpdateStatus::UpToDate { latest, .. }) => Ok(UpdateCheckDto {
+            current: current.clone(),
+            latest: latest.to_string(),
+            available: false,
+            message: "已是最新版本".into(),
+        }),
         Err(error) => Err(GuiError::Plain(format!("檢查更新失敗：{error}"))),
     }
 }
@@ -338,13 +311,13 @@ async fn gui_update_install(
     app: tauri::AppHandle,
     expected_version: String,
 ) -> Reply<UpdateInstallDto> {
-    let installer_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| {
+    let installer_dir = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent().map(|dir| {
             let mut arg = std::ffi::OsString::from("/D=");
             arg.push(dir.as_os_str());
             arg
-        }));
+        })
+    });
     let mut builder = app.updater_builder();
     if let Some(arg) = installer_dir {
         builder = builder.installer_arg(arg);
@@ -375,7 +348,7 @@ async fn gui_update_install(
 
 fn main() {
     // Resolve the sole writable source; missing files load as an empty store.
-    let runtime_connections = match initialize() {
+    let store_path = match initialize() {
         Ok(connections) => connections,
         Err(err) => {
             startup_error(&err.to_string());
@@ -396,7 +369,7 @@ fn main() {
             {
                 // A corrupt operator vault fails closed in Host commands.
                 let store = art_term_core::openab::profiles::HostStore::load(
-                    runtime_connections.clone(),
+                    store_path.clone(),
                     Arc::new(dpapi::WindowsCredentialCipher),
                 );
                 #[cfg(all(debug_assertions, feature = "openab-fixture"))]
@@ -412,12 +385,10 @@ fn main() {
                 app.manage(Arc::new(runtime_hosts::RuntimeHosts {
                     store,
                     admin,
-                    connections: None,
                     #[cfg(all(debug_assertions, feature = "openab-fixture"))]
                     fixture_ca,
                 }));
-                let preview: Arc<dyn RuntimePreview> =
-                    Arc::new(NativePreview { connections: None });
+                let preview: Arc<dyn RuntimePreview> = Arc::new(NativePreview);
                 app.manage(preview);
             }
             Ok(())

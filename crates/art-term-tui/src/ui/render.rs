@@ -539,7 +539,7 @@ pub(super) fn draw_modal(app: &App, modal: &Modal, frame: &mut Frame) -> HitMap 
             return draw_fields(
                 &form.fields,
                 form.active,
-                if matches!(form.category, art_term_core::connections::Category::Agent) {
+                if matches!(form.category, art_term_core::model::Category::Agent) {
                     if form.previous.is_some() {
                         "編輯 Agent / Edit"
                     } else {
@@ -835,10 +835,7 @@ pub(super) fn draw_modal(app: &App, modal: &Modal, frame: &mut Frame) -> HitMap 
                 ("返回 / Back", true),
             ];
             let rows_height = if inner.height >= 6 { 3u16 } else { 0 };
-            let detail_height = inner
-                .height
-                .saturating_sub(rows_height + 1)
-                .max(1);
+            let detail_height = inner.height.saturating_sub(rows_height + 1).max(1);
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from(format!("目前版本 / Current: {current}")),

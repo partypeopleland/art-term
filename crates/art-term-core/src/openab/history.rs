@@ -3,9 +3,9 @@ use super::{
     api::AdminClient,
     profiles::HostSnapshot,
     screenshot::ShellOwnership,
-    secret::Secret,
     session::{SessionBinding, SessionError, SessionHandle},
 };
+use crate::secret::Secret;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

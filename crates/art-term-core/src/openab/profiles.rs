@@ -1,12 +1,16 @@
 #[path = "connection_order.rs"]
 mod connection_order;
-pub use connection_order::ConnectionKind;
 #[path = "import.rs"]
 mod import;
 #[path = "instance_profiles.rs"]
 mod instance_profiles;
-use super::{
-    api::ApiError,
+use super::api::ApiError;
+pub use crate::model::{HostProfile, HostSnapshot};
+use crate::{
+    model::{
+        canonical_origin, is_canonical_uuid, is_legacy_slug, validate_profile_name, Category,
+        CodingCli, ConnectionMetadata, DesktopTransport,
+    },
     secret::{CredentialCipher, CredentialContext, Secret},
 };
 pub use import::{
@@ -20,7 +24,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use url::Url;
 
 const SCHEMA: u32 = 1;
 /// On-disk document versions; schema 6 adds the opaque `desktops` extension.
@@ -33,26 +36,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct HostProfile {
-    pub id: String,
-    pub revision: u64,
-    pub name: String,
-    pub base_url: String,
-    pub credential_present: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<crate::connections::ConnectionMetadata>,
-}
-/// Immutable endpoint and native credential captured under the store lock.
-#[derive(Debug)]
-pub struct HostSnapshot {
-    pub profile: HostProfile,
-    pub credential: Secret,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 struct Record {
     profile: HostProfile,
     ciphertext: Vec<u8>,
@@ -77,11 +61,11 @@ struct DiskConnection {
     revision: u64,
     name: String,
     openab_pty_url: String,
-    category: crate::connections::Category,
+    category: Category,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    desktop_transport: Option<crate::connections::DesktopTransport>,
+    desktop_transport: Option<DesktopTransport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    coding_cli: Option<crate::connections::CodingCli>,
+    coding_cli: Option<CodingCli>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_ciphertext: Option<Vec<u8>>,
 }
@@ -118,7 +102,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Record>, ApiError> {
                         name: c.name,
                         base_url: c.openab_pty_url,
                         credential_present: c.credential_ciphertext.is_some(),
-                        metadata: Some(crate::connections::ConnectionMetadata {
+                        metadata: Some(ConnectionMetadata {
                             display_name: c.display_name,
                             category: c.category,
                             desktop_transport: c.desktop_transport,
@@ -130,7 +114,7 @@ fn decode(bytes: &[u8]) -> Result<Vec<Record>, ApiError> {
             })
             .collect();
     }
-    let legacy = crate::connections::parse(text).map_err(|_| ApiError::Protocol)?;
+    let legacy = crate::legacy_connections::parse(text).map_err(|_| ApiError::Protocol)?;
     Ok(legacy
         .connections
         .into_iter()
@@ -194,19 +178,14 @@ fn validate_records(records: &[Record]) -> Result<(), ApiError> {
     let mut ids = std::collections::HashSet::new();
     let mut origins = std::collections::HashSet::new();
     for r in records {
-        validate_name(&r.profile.name)?;
+        validate_profile_name(&r.profile.name).map_err(|_| ApiError::Protocol)?;
+        // Load path validates the retained raw value — normalization is
+        // a write-path concern only.
         if let Some(m) = &r.profile.metadata {
             m.validate().map_err(|_| ApiError::Protocol)?;
         }
         let id = &r.profile.id;
-        let slug = !id.is_empty()
-            && id.len() <= 32
-            && id
-                .bytes()
-                .enumerate()
-                .all(|(i, b)| b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b == b'-'));
-        let uuid = uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == *id);
-        if (!slug && !uuid)
+        if (!is_legacy_slug(id) && !is_canonical_uuid(id))
             || !ids.insert(id)
             || r.profile.revision == 0
             || canonical_origin(&r.profile.base_url)? != r.profile.base_url
@@ -247,44 +226,6 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
     source.map(|bytes| Sha256::digest(bytes).to_vec())
 }
 
-pub fn canonical_origin(value: &str) -> Result<String, ApiError> {
-    if value.len() > 2048
-        || value.trim() != value
-        || value.contains('\\')
-        || value.chars().any(char::is_control)
-    {
-        return Err(ApiError::Protocol);
-    }
-    // Reject raw path/userinfo before URL normalization can erase hostile forms.
-    let authority = value.split_once("://").ok_or(ApiError::Protocol)?.1;
-    let (authority, path) = authority.split_once('/').unwrap_or((authority, ""));
-    if authority.contains('@') || !path.is_empty() {
-        return Err(ApiError::Protocol);
-    }
-    let url = Url::parse(value).map_err(|_| ApiError::Protocol)?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return Err(ApiError::Protocol);
-    }
-    Ok(url.to_string())
-}
-fn validate_name(name: &str) -> Result<(), ApiError> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.trim() != name
-        || name.chars().any(char::is_control)
-    {
-        Err(ApiError::Protocol)
-    } else {
-        Ok(())
-    }
-}
 fn context(profile: &HostProfile) -> CredentialContext {
     CredentialContext {
         schema: SCHEMA,
@@ -428,21 +369,12 @@ impl HostStore {
         name: String,
         base_url: String,
         credential: Secret,
-        mut metadata: Option<crate::connections::ConnectionMetadata>,
+        mut metadata: Option<ConnectionMetadata>,
     ) -> Result<HostProfile, ApiError> {
         if let Some(m) = &mut metadata {
-            if m.display_name
-                .as_ref()
-                .is_some_and(|v| v.chars().any(char::is_control))
-            {
-                return Err(ApiError::Protocol);
-            }
-            m.normalize_display_name();
+            m.normalize_and_validate().map_err(|_| ApiError::Protocol)?;
         }
-        validate_name(&name)?;
-        if let Some(m) = &metadata {
-            m.validate().map_err(|_| ApiError::Protocol)?;
-        }
+        validate_profile_name(&name).map_err(|_| ApiError::Protocol)?;
         let profile = HostProfile {
             id: uuid::Uuid::new_v4().to_string(),
             revision: 1,
@@ -484,22 +416,13 @@ impl HostStore {
         name: String,
         base_url: String,
         credential: Option<Secret>,
-        mut metadata: Option<crate::connections::ConnectionMetadata>,
+        mut metadata: Option<ConnectionMetadata>,
     ) -> Result<HostProfile, ApiError> {
         if let Some(m) = &mut metadata {
-            if m.display_name
-                .as_ref()
-                .is_some_and(|v| v.chars().any(char::is_control))
-            {
-                return Err(ApiError::Protocol);
-            }
-            m.normalize_display_name();
+            m.normalize_and_validate().map_err(|_| ApiError::Protocol)?;
         }
-        validate_name(&name)?;
-        if let Some(m) = &metadata {
-            m.validate().map_err(|_| ApiError::Protocol)?;
-        }
-        let origin = canonical_origin(&base_url)?;
+        validate_profile_name(&name).map_err(|_| ApiError::Protocol)?;
+        let origin = canonical_origin(&base_url).map_err(|_| ApiError::Protocol)?;
         let mut guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
         self.ensure_source()?;
         let index = guard

@@ -12,9 +12,6 @@ use art_term_core::instance_restore;
 #[path = "platform/android/mobile.rs"]
 mod mobile;
 #[cfg(target_os = "android")]
-#[path = "shared/runtime_bootstrap.rs"]
-mod runtime_bootstrap;
-#[cfg(target_os = "android")]
 #[path = "shared/runtime_hosts.rs"]
 mod runtime_hosts;
 #[cfg(target_os = "android")]
@@ -23,6 +20,9 @@ mod runtime_sessions;
 #[cfg(target_os = "android")]
 #[path = "shared/runtime_transfer.rs"]
 mod runtime_transfer;
+#[cfg(target_os = "android")]
+#[path = "shared/session_io.rs"]
+mod session_io;
 
 #[cfg(target_os = "android")]
 #[tauri::mobile_entry_point]

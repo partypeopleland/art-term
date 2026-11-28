@@ -3,7 +3,7 @@ use crate::{
     runtime_hosts::RuntimeHosts,
     runtime_sessions::{InstanceSelection, RuntimeSessions},
 };
-use art_term_core::{instance_mcp::DesktopProfile, openab::secret::Secret};
+use art_term_core::{instance_mcp::DesktopProfile, secret::Secret};
 use serde::Deserialize;
 use std::sync::Arc;
 use tauri::State;

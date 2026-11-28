@@ -1,14 +1,8 @@
 use super::{HostStore, MAX_HOSTS};
-use crate::openab::api::ApiError;
-use serde::Deserialize;
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ConnectionKind {
-    Host,
-    Agent,
-    Screen,
-}
+use crate::{
+    model::{Category, ConnectionKind},
+    openab::api::ApiError,
+};
 
 fn permutation(
     current: &[String],
@@ -55,9 +49,9 @@ impl HostStore {
             }
         } else {
             let category = if kind == ConnectionKind::Agent {
-                crate::connections::Category::Agent
+                Category::Agent
             } else {
-                crate::connections::Category::Host
+                Category::Host
             };
             let positions: Vec<_> = records
                 .iter()
@@ -67,7 +61,7 @@ impl HostStore {
                         .metadata
                         .as_ref()
                         .map(|m| m.category)
-                        .unwrap_or(crate::connections::Category::Host)
+                        .unwrap_or(Category::Host)
                         == category
                 })
                 .map(|(i, _)| i)
