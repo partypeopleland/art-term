@@ -511,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn admission_is_single_flight_and_stale_or_closed_requests_fail_before_transport() {
         use crate::vault::{Vault, VaultPaths};
-        use art_term_core::openab::secret::Secret;
+        use art_term_core::secret::Secret;
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::Builder::new()
             .prefix("art-term-desktop-")

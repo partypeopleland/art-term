@@ -10,9 +10,9 @@
 use super::{
     api::{AdminClient, SessionGrant},
     profiles::HostSnapshot,
-    secret::Secret,
     session::{OutputEvent, SessionBinding, SessionError, SessionHandle},
 };
+use crate::secret::Secret;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 

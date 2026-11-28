@@ -5,9 +5,9 @@ use art_term_core::openab::{
     profiles::{
         ExportSelection, ImportAction, ImportEntry, ImportPreview, ImportResult, ImportSelection,
     },
-    secret::Secret,
     transfer::{self, Decoded, LockedFile},
 };
+use art_term_core::secret::{Secret, SecretError};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -66,6 +66,11 @@ impl Drop for Lease {
 pub struct TransferError {
     kind: &'static str,
     message: &'static str,
+}
+impl From<SecretError> for TransferError {
+    fn from(e: SecretError) -> Self {
+        Self::from(ApiError::from(e))
+    }
 }
 impl From<ApiError> for TransferError {
     fn from(e: ApiError) -> Self {
@@ -536,16 +541,16 @@ pub fn gui_transfer_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use art_term_core::openab::{
-        profiles::HostStore,
-        secret::{CredentialCipher, CredentialContext},
+    use art_term_core::{
+        openab::profiles::HostStore,
+        secret::{CredentialCipher, CredentialContext, SecretError},
     };
     struct Cipher;
     impl CredentialCipher for Cipher {
-        fn seal(&self, _: &Secret, _: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+        fn seal(&self, _: &Secret, _: &CredentialContext) -> Result<Vec<u8>, SecretError> {
             Ok(vec![1])
         }
-        fn unseal(&self, _: &[u8], _: &CredentialContext) -> Result<Secret, ApiError> {
+        fn unseal(&self, _: &[u8], _: &CredentialContext) -> Result<Secret, SecretError> {
             Secret::new("fictional".into())
         }
     }

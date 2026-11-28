@@ -67,28 +67,28 @@ impl App {
     }
     pub(super) fn settings_target_label(&self, target: &SettingsTarget) -> String {
         match target {
-            SettingsTarget::Host(selection) => {
-                self.profiles
-                    .hosts
-                    .iter()
-                    .find(|host| host.id == selection.id)
-                    .map(|host| {
-                        let agent = host.metadata.as_ref().is_some_and(|m| {
-                            m.category == art_term_core::connections::Category::Agent
-                        });
-                        let kind = if agent { "Agent" } else { "Host" };
-                        match host
-                            .metadata
-                            .as_ref()
-                            .and_then(|m| m.display_name.as_ref())
-                            .filter(|name| !name.trim().is_empty())
-                        {
-                            Some(name) => format!("{kind}：{} / {}", safe(&host.name), safe(name)),
-                            None => format!("{kind}：{}", safe(&host.name)),
-                        }
-                    })
-                    .unwrap_or_else(|| "Host：?".into())
-            }
+            SettingsTarget::Host(selection) => self
+                .profiles
+                .hosts
+                .iter()
+                .find(|host| host.id == selection.id)
+                .map(|host| {
+                    let agent = host
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m.category == art_term_core::model::Category::Agent);
+                    let kind = if agent { "Agent" } else { "Host" };
+                    match host
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.display_name.as_ref())
+                        .filter(|name| !name.trim().is_empty())
+                    {
+                        Some(name) => format!("{kind}：{} / {}", safe(&host.name), safe(name)),
+                        None => format!("{kind}：{}", safe(&host.name)),
+                    }
+                })
+                .unwrap_or_else(|| "Host：?".into()),
             SettingsTarget::Screen(selection) => self
                 .profiles
                 .screens

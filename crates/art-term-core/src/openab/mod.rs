@@ -7,7 +7,6 @@ mod dev_tls;
 pub mod history;
 pub mod profiles;
 pub mod screenshot;
-pub mod secret;
 pub mod session;
 #[cfg(test)]
 mod tests;

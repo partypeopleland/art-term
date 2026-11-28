@@ -1,4 +1,5 @@
-use super::{profiles::HostSnapshot, secret::Secret};
+use super::profiles::HostSnapshot;
+use crate::{model::ValidationError, secret::Secret};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION},
     Method, StatusCode,
@@ -46,6 +47,19 @@ impl fmt::Display for ApiError {
     }
 }
 impl std::error::Error for ApiError {}
+impl From<ValidationError> for ApiError {
+    fn from(_: ValidationError) -> Self {
+        ApiError::Protocol
+    }
+}
+impl From<crate::secret::SecretError> for ApiError {
+    fn from(error: crate::secret::SecretError) -> Self {
+        match error {
+            crate::secret::SecretError::InvalidFormat => ApiError::Protocol,
+            crate::secret::SecretError::Storage => ApiError::Storage,
+        }
+    }
+}
 fn network_error(error: reqwest::Error) -> ApiError {
     if error.is_timeout() {
         return ApiError::Timeout;
@@ -86,15 +100,7 @@ fn status_error(status: StatusCode) -> ApiError {
 }
 const ADMIN_REPLY_MAX: usize = 1024 * 1024;
 pub(crate) fn validate_session_name(name: &str) -> Result<(), ApiError> {
-    if !(1..=32).contains(&name.len())
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        Err(ApiError::Protocol)
-    } else {
-        Ok(())
-    }
+    crate::model::validate_session_name(name).map_err(|_| ApiError::Protocol)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -218,7 +224,7 @@ impl AdminClient {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<Zeroizing<Vec<u8>>, ApiError> {
-        let origin = super::profiles::canonical_origin(&host.profile.base_url)?;
+        let origin = crate::model::canonical_origin(&host.profile.base_url)?;
         self.request_at(&origin, &host.credential, method, path, body)
             .await
     }

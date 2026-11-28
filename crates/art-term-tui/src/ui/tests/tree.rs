@@ -119,11 +119,11 @@ async fn connection_tree_preserves_saved_type_order_and_chinese_aliases() {
     for (id, category, display_name) in [
         (
             "agent-b",
-            art_term_core::connections::Category::Agent,
+            art_term_core::model::Category::Agent,
             Some("開發助手"),
         ),
-        ("host-a", art_term_core::connections::Category::Host, None),
-        ("agent-a", art_term_core::connections::Category::Agent, None),
+        ("host-a", art_term_core::model::Category::Host, None),
+        ("agent-a", art_term_core::model::Category::Agent, None),
     ] {
         app.profiles.hosts.push(HostProfile {
             id: id.into(),
@@ -131,7 +131,7 @@ async fn connection_tree_preserves_saved_type_order_and_chinese_aliases() {
             name: id.into(),
             base_url: format!("https://{id}.test/"),
             credential_present: true,
-            metadata: Some(art_term_core::connections::ConnectionMetadata {
+            metadata: Some(art_term_core::model::ConnectionMetadata {
                 category,
                 display_name: display_name.map(String::from),
                 ..Default::default()

@@ -4,6 +4,7 @@ use crate::{
     tab::{self, TabClient, TabId, TerminalSize},
     vault::Vault,
 };
+use art_term_core::secret::{Secret, SecretError};
 use art_term_core::{
     instance_mcp::{DesktopProfile, DesktopSnapshot},
     openab::{
@@ -14,11 +15,11 @@ use art_term_core::{
             ImportPreview, ImportSelection, TransferKind,
         },
         screenshot::ShellOwnership,
-        secret::Secret,
         session::{SessionBinding, SessionError, SessionHandle},
         transfer,
     },
 };
+
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{HashMap, HashSet},
@@ -49,6 +50,11 @@ pub(crate) enum BackendError {
 impl From<ApiError> for BackendError {
     fn from(value: ApiError) -> Self {
         Self::Api(value)
+    }
+}
+impl From<SecretError> for BackendError {
+    fn from(value: SecretError) -> Self {
+        Self::Api(ApiError::from(value))
     }
 }
 impl From<SessionError> for BackendError {
@@ -82,7 +88,7 @@ impl From<&HostProfile> for HostSelection {
     }
 }
 pub(crate) struct HostEdit {
-    pub category: art_term_core::connections::Category,
+    pub category: art_term_core::model::Category,
     pub previous: Option<HostSelection>,
     pub name: String,
     pub base_url: String,
@@ -419,7 +425,7 @@ impl Backend {
                 edit.name,
                 edit.base_url,
                 credential.ok_or(ApiError::Auth)?,
-                Some(art_term_core::connections::ConnectionMetadata {
+                Some(art_term_core::model::ConnectionMetadata {
                     display_name: None,
                     category: edit.category,
                     ..Default::default()
@@ -780,7 +786,7 @@ mod tests {
     async fn add(backend: &Backend) -> HostSelection {
         backend
             .save_host(HostEdit {
-                category: art_term_core::connections::Category::Host,
+                category: art_term_core::model::Category::Host,
                 previous: None,
                 name: "Fixture".into(),
                 base_url: "https://fixture.example".into(),
@@ -795,7 +801,7 @@ mod tests {
         let (_root, backend) = backend();
         let selected = backend
             .save_host(HostEdit {
-                category: art_term_core::connections::Category::Agent,
+                category: art_term_core::model::Category::Agent,
                 previous: None,
                 name: "Agent".into(),
                 base_url: "https://agent.fixture".into(),
@@ -806,10 +812,10 @@ mod tests {
         let before = backend.inner.store.snapshot(&selected.id).unwrap();
         assert_eq!(
             before.profile.metadata.as_ref().unwrap().category,
-            art_term_core::connections::Category::Agent
+            art_term_core::model::Category::Agent
         );
         let mut metadata = before.profile.metadata.clone().unwrap();
-        metadata.desktop_transport = Some(art_term_core::connections::DesktopTransport::RuntimeMcp);
+        metadata.desktop_transport = Some(art_term_core::model::DesktopTransport::RuntimeMcp);
         let configured = backend
             .inner
             .store
@@ -824,7 +830,7 @@ mod tests {
             .unwrap();
         let edited = backend
             .save_host(HostEdit {
-                category: art_term_core::connections::Category::Agent,
+                category: art_term_core::model::Category::Agent,
                 previous: Some(HostSelection::from(&configured)),
                 name: "Renamed Agent".into(),
                 base_url: "https://agent.fixture".into(),
@@ -880,9 +886,9 @@ mod tests {
     async fn profile_edits_preserve_metadata_and_reject_stale_revisions_or_missing_replacement() {
         let (_root, backend) = backend();
         let first = add(&backend).await;
-        let metadata = art_term_core::connections::ConnectionMetadata {
+        let metadata = art_term_core::model::ConnectionMetadata {
             display_name: None,
-            category: art_term_core::connections::Category::Agent,
+            category: art_term_core::model::Category::Agent,
             ..Default::default()
         };
         let changed = backend
@@ -900,7 +906,7 @@ mod tests {
         let current = HostSelection::from(&changed);
         let saved = backend
             .save_host(HostEdit {
-                category: art_term_core::connections::Category::Agent,
+                category: art_term_core::model::Category::Agent,
                 previous: Some(current.clone()),
                 name: "Renamed".into(),
                 base_url: "https://fixture.example".into(),
@@ -913,7 +919,7 @@ mod tests {
         assert_eq!(snapshot.profile.metadata, Some(metadata));
         assert!(backend
             .save_host(HostEdit {
-                category: art_term_core::connections::Category::Agent,
+                category: art_term_core::model::Category::Agent,
                 previous: Some(current),
                 name: "Stale".into(),
                 base_url: "https://fixture.example".into(),
@@ -923,7 +929,7 @@ mod tests {
             .is_err());
         assert!(backend
             .save_host(HostEdit {
-                category: art_term_core::connections::Category::Agent,
+                category: art_term_core::model::Category::Agent,
                 previous: Some(saved.clone()),
                 name: "Redirect".into(),
                 base_url: "https://another.example".into(),

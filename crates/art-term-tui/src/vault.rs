@@ -2,11 +2,9 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
-use art_term_core::openab::{
-    api::ApiError,
-    profiles::HostStore,
-    secret::{CredentialCipher, CredentialContext, Secret},
-};
+use art_term_core::openab::{api::ApiError, profiles::HostStore};
+use art_term_core::secret::{CredentialCipher, CredentialContext, Secret, SecretError};
+
 use std::{
     ffi::OsString,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -261,11 +259,12 @@ impl TtyCipher {
 }
 
 impl CredentialCipher for TtyCipher {
-    fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+    fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, SecretError> {
         let mut header = [0; RECORD_HEADER];
         header[..RECORD_MAGIC.len()].copy_from_slice(RECORD_MAGIC);
-        getrandom::fill(&mut header[RECORD_MAGIC.len()..]).map_err(|_| ApiError::Storage)?;
-        let cipher = Aes256Gcm::new_from_slice(self.key.as_ref()).map_err(|_| ApiError::Storage)?;
+        getrandom::fill(&mut header[RECORD_MAGIC.len()..]).map_err(|_| SecretError::Storage)?;
+        let cipher =
+            Aes256Gcm::new_from_slice(self.key.as_ref()).map_err(|_| SecretError::Storage)?;
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&header[RECORD_MAGIC.len()..]),
@@ -274,20 +273,21 @@ impl CredentialCipher for TtyCipher {
                     aad: &Self::aad(context),
                 },
             )
-            .map_err(|_| ApiError::Storage)?;
+            .map_err(|_| SecretError::Storage)?;
         let mut bytes = header.to_vec();
         bytes.extend_from_slice(&ciphertext);
         Ok(bytes)
     }
 
-    fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, ApiError> {
+    fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, SecretError> {
         if bytes.len() < RECORD_HEADER + TAG_BYTES + 1
             || bytes.len() > RECORD_HEADER + TAG_BYTES + 1024
             || &bytes[..RECORD_MAGIC.len()] != RECORD_MAGIC
         {
-            return Err(ApiError::Storage);
+            return Err(SecretError::Storage);
         }
-        let cipher = Aes256Gcm::new_from_slice(self.key.as_ref()).map_err(|_| ApiError::Storage)?;
+        let cipher =
+            Aes256Gcm::new_from_slice(self.key.as_ref()).map_err(|_| SecretError::Storage)?;
         let plain = Zeroizing::new(
             cipher
                 .decrypt(
@@ -297,10 +297,10 @@ impl CredentialCipher for TtyCipher {
                         aad: &Self::aad(context),
                     },
                 )
-                .map_err(|_| ApiError::Storage)?,
+                .map_err(|_| SecretError::Storage)?,
         );
-        let text = std::str::from_utf8(&plain).map_err(|_| ApiError::Storage)?;
-        Secret::new(text.to_owned()).map_err(|_| ApiError::Storage)
+        let text = std::str::from_utf8(&plain).map_err(|_| SecretError::Storage)?;
+        Secret::new(text.to_owned()).map_err(|_| SecretError::Storage)
     }
 }
 

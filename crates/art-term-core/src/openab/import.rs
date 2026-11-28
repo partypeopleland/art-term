@@ -1,9 +1,12 @@
 //! Store↔transfer coordination: snapshot export and transactional preview/apply import.
-use super::{context, instance_profiles, HostProfile, HostStore, Record, MAX_HOSTS};
-use crate::openab::{
-    api::ApiError,
+use super::{context, instance_profiles, HostStore, Record, MAX_HOSTS};
+use crate::{
+    model::{ConnectionMetadata, DesktopProfile, HostProfile},
+    openab::{
+        api::ApiError,
+        transfer::{Entry, Payload, ScreenEntry},
+    },
     secret::Secret,
-    transfer::{Entry, Payload, ScreenEntry},
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,14 +41,14 @@ pub struct ImportEntry {
 pub enum ImportDetails {
     Host {
         origin: String,
-        metadata: crate::connections::ConnectionMetadata,
+        metadata: ConnectionMetadata,
         has_credential: bool,
         target: Option<Box<HostProfile>>,
     },
     Screen {
         mcp_url: String,
         has_token: bool,
-        target: Option<crate::instance_mcp::DesktopProfile>,
+        target: Option<DesktopProfile>,
     },
 }
 impl ImportEntry {
@@ -83,7 +86,7 @@ pub struct ImportResult {
     pub updated: usize,
     pub skipped: usize,
     pub profiles: Vec<HostProfile>,
-    pub desktops: Vec<crate::instance_mcp::DesktopProfile>,
+    pub desktops: Vec<DesktopProfile>,
 }
 impl HostStore {
     /// One lock, expected revisions, and no unseal at all for the public mode.
@@ -140,11 +143,7 @@ impl HostStore {
             entries.push(Entry {
                 name: r.profile.name.clone(),
                 origin: r.profile.base_url.clone(),
-                metadata: crate::runtime_preview::resolve_metadata(
-                    r.profile.metadata.as_ref(),
-                    None,
-                    &r.profile.base_url,
-                ),
+                metadata: r.profile.metadata.clone().unwrap_or_default(),
                 credential: if include_credentials && !r.ciphertext.is_empty() {
                     Some(self.cipher.unseal(&r.ciphertext, &context(&r.profile))?)
                 } else {
@@ -366,7 +365,7 @@ impl HostStore {
                 };
                 let (profile, index) = match (choice.action, target) {
                     (ImportAction::Add, None) if info.match_status == "new" => (
-                        crate::instance_mcp::DesktopProfile {
+                        DesktopProfile {
                             id: uuid::Uuid::new_v4().to_string(),
                             revision: 1,
                             name: entry.name,
@@ -381,7 +380,7 @@ impl HostStore {
                             .position(|r| r.profile == *old)
                             .ok_or(ApiError::StateChanged)?;
                         (
-                            crate::instance_mcp::DesktopProfile {
+                            DesktopProfile {
                                 id: old.id.clone(),
                                 revision: old
                                     .revision
@@ -399,18 +398,16 @@ impl HostStore {
                 if choice.credential.is_some() && (index.is_some() || entry.token.is_some()) {
                     return Err(ApiError::Protocol);
                 }
-                let token = entry
-                    .token
-                    .take()
-                    .or(choice.credential)
-                    .map(Ok)
-                    .unwrap_or_else(|| {
+                let token = match entry.token.take().or(choice.credential) {
+                    Some(token) => token,
+                    None => {
                         let i = index.ok_or(ApiError::Protocol)?;
                         self.cipher.unseal(
                             &desktops[i].token_ciphertext,
                             &instance_profiles::desktop_context(&desktops[i].profile),
-                        )
-                    })?;
+                        )?
+                    }
+                };
                 if !token.expose().is_ascii() {
                     return Err(ApiError::Protocol);
                 }

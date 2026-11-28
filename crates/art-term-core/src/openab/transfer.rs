@@ -1,6 +1,12 @@
 //! Strict, bounded portable connection files. Sensitive owners never implement IPC Serialize.
-use super::{api::ApiError, profiles::canonical_origin, secret::Secret};
-use crate::connections::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
+use super::api::ApiError;
+use crate::{
+    model::{
+        canonical_mcp_url, canonical_origin, Category, CodingCli, ConnectionMetadata,
+        DesktopTransport,
+    },
+    secret::Secret,
+};
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Nonce,
@@ -311,8 +317,9 @@ impl Payload {
             if !origins.insert(e.origin.clone()) {
                 return Err(ApiError::Protocol);
             }
-            e.metadata.validate().map_err(|_| ApiError::Protocol)?;
-            e.metadata.normalize_display_name();
+            e.metadata
+                .normalize_and_validate()
+                .map_err(|_| ApiError::Protocol)?;
             size += e.name.len()
                 + e.origin.len()
                 + serde_json::to_vec(&Metadata::from(&e.metadata))
@@ -330,7 +337,7 @@ impl Payload {
             {
                 return Err(ApiError::Protocol);
             }
-            e.mcp_url = crate::instance_mcp::canonical_url(&e.mcp_url)?;
+            e.mcp_url = canonical_mcp_url(&e.mcp_url).map_err(|_| ApiError::Protocol)?;
             if !urls.insert(e.mcp_url.clone())
                 || e.token.as_ref().is_some_and(|t| !t.expose().is_ascii())
             {

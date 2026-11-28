@@ -1,7 +1,7 @@
 //! Native MCP operations; credentials never enter frontend readback DTOs.
-use crate::openab::{api::ApiError, secret::Secret};
+pub use crate::model::{DesktopProfile, DesktopSnapshot};
+use crate::secret::Secret;
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -9,46 +9,6 @@ use std::{
 };
 
 pub const LIMIT: usize = 16 * 1024 * 1024;
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DesktopProfile {
-    pub id: String,
-    pub revision: u64,
-    pub name: String,
-    pub mcp_url: String,
-    pub token_present: bool,
-}
-pub struct DesktopSnapshot {
-    pub profile: DesktopProfile,
-    pub token: Secret,
-}
-pub fn canonical_url(raw: &str) -> Result<String, ApiError> {
-    if raw.len() > 2048
-        || raw.trim() != raw
-        || raw.contains('\\')
-        || raw.chars().any(char::is_control)
-    {
-        return Err(ApiError::Protocol);
-    }
-    if raw
-        .split_once("://")
-        .is_none_or(|(_, rest)| rest.split('/').next().unwrap_or_default().contains('@'))
-    {
-        return Err(ApiError::Protocol);
-    }
-    let u = url::Url::parse(raw).map_err(|_| ApiError::Protocol)?;
-    if !matches!(u.scheme(), "http" | "https")
-        || u.host_str().is_none()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || u.path() != "/mcp"
-    {
-        return Err(ApiError::Protocol);
-    }
-    Ok(u.to_string())
-}
 fn trusted_http(ip: IpAddr) -> bool {
     if ip.is_loopback() {
         return true;
@@ -71,7 +31,7 @@ impl Mcp {
     pub async fn connect(snapshot: DesktopSnapshot) -> anyhow::Result<Self> {
         anyhow::ensure!(snapshot.token.expose().is_ascii(), "桌面 token 格式不符");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        let url = canonical_url(&snapshot.profile.mcp_url)
+        let url = crate::model::canonical_mcp_url(&snapshot.profile.mcp_url)
             .map_err(|_| anyhow::anyhow!("桌面網址格式不符"))?;
         let u = url::Url::parse(&url)?;
         let mut builder = reqwest::Client::builder()
@@ -481,7 +441,7 @@ mod tests {
             "http://127.0.0.1/mcp#fragment",
             "ftp://127.0.0.1/mcp",
         ] {
-            assert!(canonical_url(url).is_err());
+            assert!(crate::model::canonical_mcp_url(url).is_err());
         }
     }
 }

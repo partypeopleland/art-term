@@ -2,7 +2,7 @@
 //! grants never cross the WebView boundary.
 use crate::runtime_hosts::RuntimeHosts;
 use crate::runtime_sessions::{GuiOutput, RuntimePreview, RuntimeSessions, SessionFailure};
-use art_term_core::session_io::{DesktopStateDto, ScreenshotDto, SessionDto};
+use crate::session_io::{DesktopStateDto, ScreenshotDto, SessionDto};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
@@ -35,35 +35,10 @@ fn gui_platform() -> &'static str {
     "android"
 }
 
-/// Android Runtime desktop bridge. All I/O uses authenticated native binding.
-struct NativePreview {
-    connections: Option<art_term_core::connections::Connections>,
-}
-impl RuntimePreview for NativePreview {
-    fn mapped<'a>(
-        &'a self,
-        canonical_origin: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = anyhow::Result<Option<art_term_core::runtime_preview::RuntimeMapping>>,
-                > + Send
-                + 'a,
-        >,
-    > {
-        let origin = canonical_origin.to_owned();
-        Box::pin(async move {
-            // Canonicalize defensively; an un-canonical origin maps to nothing.
-            let Ok(canonical) = art_term_core::openab::profiles::canonical_origin(&origin) else {
-                return Ok(None);
-            };
-            Ok(self
-                .connections
-                .as_ref()
-                .and_then(|c| art_term_core::runtime_preview::mapping_for(c, &canonical)))
-        })
-    }
-}
+/// Android Runtime desktop bridge. The runtime-mcp route comes only
+/// from the persisted Host metadata — there is no catalog fallback.
+struct NativePreview;
+impl RuntimePreview for NativePreview {}
 
 #[tauri::command]
 async fn mobile_desktop(
@@ -190,8 +165,7 @@ fn update_error(error: art_term_core::release::ReleaseError) -> String {
 #[tauri::command]
 async fn mobile_update_check(app: AppHandle) -> Result<UpdateCheckDto, String> {
     let current = app.package_info().version.to_string();
-    let client = art_term_core::release::ReleaseClient::new()
-        .map_err(update_error)?;
+    let client = art_term_core::release::ReleaseClient::new().map_err(update_error)?;
     match client
         .check_for_update(&current, |version| {
             vec![
@@ -208,7 +182,9 @@ async fn mobile_update_check(app: AppHandle) -> Result<UpdateCheckDto, String> {
             available: false,
             message: "已是最新版本".into(),
         }),
-        art_term_core::release::UpdateStatus::Available { latest, release, .. } => Ok(UpdateCheckDto {
+        art_term_core::release::UpdateStatus::Available {
+            latest, release, ..
+        } => Ok(UpdateCheckDto {
             current,
             latest: latest.to_string(),
             available: true,
@@ -223,8 +199,7 @@ async fn mobile_update_install(
     expected_version: String,
 ) -> Result<UpdateInstallDto, String> {
     let current = app.package_info().version.to_string();
-    let client = art_term_core::release::ReleaseClient::new()
-        .map_err(update_error)?;
+    let client = art_term_core::release::ReleaseClient::new().map_err(update_error)?;
     let status = client
         .check_for_update(&current, |version| {
             vec![
@@ -248,10 +223,7 @@ async fn mobile_update_install(
     let expected = sums
         .get(&apk_name)
         .ok_or_else(|| format!("SHA256SUMS 缺少 {apk_name}"))?;
-    let cache = app
-        .path()
-        .cache_dir()
-        .map_err(|error| error.to_string())?;
+    let cache = app.path().cache_dir().map_err(|error| error.to_string())?;
     let dir = cache.join("updates");
     tokio::fs::create_dir_all(&dir)
         .await
@@ -290,9 +262,7 @@ pub fn run() {
         .manage(Arc::new(RuntimeSessions::default()))
         .setup(|app| {
             let hosts = Arc::new(crate::android_operator::initialize(app.handle()));
-            let preview: Arc<dyn RuntimePreview> = Arc::new(NativePreview {
-                connections: hosts.connections.clone(),
-            });
+            let preview: Arc<dyn RuntimePreview> = Arc::new(NativePreview);
             app.manage(hosts);
             app.manage(preview);
             Ok(())

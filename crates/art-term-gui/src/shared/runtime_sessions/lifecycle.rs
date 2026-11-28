@@ -12,7 +12,7 @@ impl RuntimeSessions {
         binding: SessionBinding,
         grant: Option<SessionGrant>,
         attached: bool,
-        desktop: Option<RuntimeMapping>,
+        desktop: bool,
     ) -> Result<TargetDto, ApiError> {
         let mut targets = self.targets.lock().map_err(|_| ApiError::Storage)?;
         // Officially the session name is the identity — a generation
@@ -37,7 +37,7 @@ impl RuntimeSessions {
                 kind: "host".into(),
                 running: true,
                 phase: if attached { "attached" } else { "ready" }.into(),
-                desktop_available: target.desktop.is_some(),
+                desktop_available: target.desktop,
             });
         }
         // A changed profile or session incarnation invalidates the old target;
@@ -65,7 +65,7 @@ impl RuntimeSessions {
             kind: "host".into(),
             running: true,
             phase: if attached { "attached" } else { "ready" }.into(),
-            desktop_available: desktop.is_some(),
+            desktop_available: desktop,
         };
         targets.insert(
             id,
@@ -391,7 +391,8 @@ impl RuntimeSessions {
         let result = connection
             .recovery
             .resume(connection.cancel.subscribe(), || {
-                let retry = Secret::new(token.expose().to_owned()).map_err(SessionError::from);
+                let retry = Secret::new(token.expose().to_owned())
+                    .map_err(|e| SessionError::from(ApiError::from(e)));
                 let binding = binding.clone();
                 async move {
                     let token = retry?;

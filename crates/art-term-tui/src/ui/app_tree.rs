@@ -26,7 +26,7 @@ impl App {
             for (index, host) in self.profiles.hosts.iter().enumerate().filter(|(_, h)| {
                 h.metadata
                     .as_ref()
-                    .is_some_and(|m| m.category == art_term_core::connections::Category::Agent)
+                    .is_some_and(|m| m.category == art_term_core::model::Category::Agent)
                     == agent
             }) {
                 let selection = HostSelection::from(host);

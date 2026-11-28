@@ -276,7 +276,7 @@ impl Field {
     }
 }
 struct HostForm {
-    category: art_term_core::connections::Category,
+    category: art_term_core::model::Category,
     previous: Option<HostSelection>,
     fields: [Field; 3],
     active: usize,
@@ -288,7 +288,7 @@ impl HostForm {
             category: host
                 .and_then(|h| h.metadata.as_ref())
                 .map(|m| m.category)
-                .unwrap_or(art_term_core::connections::Category::Host),
+                .unwrap_or(art_term_core::model::Category::Host),
             fields: [
                 Field::new(
                     "名稱 / Name",
@@ -311,7 +311,7 @@ impl HostForm {
     }
     fn agent() -> Self {
         let mut form = Self::new(None);
-        form.category = art_term_core::connections::Category::Agent;
+        form.category = art_term_core::model::Category::Agent;
         form
     }
     fn edit(mut self) -> HostEdit {

@@ -3,13 +3,14 @@ use crate::{
     terminal::{Terminal, WheelInput},
 };
 use art_term_core::openab::{
-    api::AdminClient,
+    api::{AdminClient, ApiError},
     history::{self, HistoryChannel, HistoryReply, HistoryRequest, HistoryVersion},
     profiles::HostStore,
     screenshot::ShellOwnership,
-    secret::Secret,
     session::{OutputEvent, Recovery, SessionBinding, SessionError, SessionHandle},
 };
+use art_term_core::secret::Secret;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use crossterm::event::{KeyEvent, MouseEvent};
 use std::{
@@ -614,7 +615,8 @@ impl Tab {
             }
             let recovered = Recovery::default()
                 .resume(cancel.clone(), || {
-                    let retry = Secret::new(token.expose().to_owned()).map_err(SessionError::from);
+                    let retry = Secret::new(token.expose().to_owned())
+                        .map_err(|e| SessionError::from(ApiError::from(e)));
                     let binding = binding.clone();
                     let connector = connector.clone();
                     async move {

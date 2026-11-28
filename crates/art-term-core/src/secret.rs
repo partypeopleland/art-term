@@ -1,19 +1,37 @@
 use std::fmt;
 use zeroize::Zeroizing;
 
+/// Credential storage/format failure. `InvalidFormat` means the supplied
+/// value itself violates the secret contract; `Storage` means the platform
+/// cipher or protected store failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretError {
+    InvalidFormat,
+    Storage,
+}
+impl fmt::Display for SecretError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidFormat => "Invalid credential format",
+            Self::Storage => "Protected credential storage unavailable",
+        })
+    }
+}
+impl std::error::Error for SecretError {}
+
 /// Non-serializable, zeroizing native-only credential or session token.
 ///
 /// ```compile_fail
-/// use art_term_core::openab::secret::Secret;
+/// use art_term_core::secret::Secret;
 /// let secret = Secret::new("one-shot-credential".into()).unwrap();
 /// let _ = serde_json::to_string(&secret);
 /// ```
 pub struct Secret(Zeroizing<String>);
 impl Secret {
-    pub fn new(value: String) -> Result<Self, super::api::ApiError> {
+    pub fn new(value: String) -> Result<Self, SecretError> {
         let value = Zeroizing::new(value);
         if value.is_empty() || value.len() > 1024 || value.bytes().any(|b| b <= 32 || b == 127) {
-            return Err(super::api::ApiError::Protocol);
+            return Err(SecretError::InvalidFormat);
         }
         Ok(Self(value))
     }
@@ -44,14 +62,6 @@ impl CredentialContext {
     }
 }
 pub trait CredentialCipher: Send + Sync {
-    fn seal(
-        &self,
-        secret: &Secret,
-        context: &CredentialContext,
-    ) -> Result<Vec<u8>, super::api::ApiError>;
-    fn unseal(
-        &self,
-        bytes: &[u8],
-        context: &CredentialContext,
-    ) -> Result<Secret, super::api::ApiError>;
+    fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, SecretError>;
+    fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, SecretError>;
 }

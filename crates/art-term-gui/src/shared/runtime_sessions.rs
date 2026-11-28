@@ -1,18 +1,15 @@
 //! Native runtime routing; credentials/grants never cross the WebView boundary.
 use crate::runtime_hosts::{HostError, RuntimeHosts};
+use crate::session_io::{DesktopStateDto, HostDto, ScreenshotDto, SessionDto, TargetDto};
 use anyhow::Context;
-use art_term_core::{
-    openab::{
-        api::{ApiError, SessionGrant},
-        history::{self, HistoryChannel, HistoryReply, HistoryRequest},
-        profiles::HostSnapshot,
-        screenshot::{self, Mode, ShellOwnership},
-        secret::Secret,
-        session::{OutputEvent, Recovery, SessionBinding, SessionError, SessionHandle},
-    },
-    runtime_preview::RuntimeMapping,
-    session_io::{DesktopStateDto, HostDto, ScreenshotDto, SessionDto, TargetDto},
+use art_term_core::openab::{
+    api::{ApiError, SessionGrant},
+    history::{self, HistoryChannel, HistoryReply, HistoryRequest},
+    profiles::HostSnapshot,
+    screenshot::{self, Mode, ShellOwnership},
+    session::{OutputEvent, Recovery, SessionBinding, SessionError, SessionHandle},
 };
+use art_term_core::secret::Secret;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Serialize;
 use std::{
@@ -37,15 +34,6 @@ pub struct InstanceSelection {
 /// origin, identity, revision and generation fences before and after HTTPS I/O.
 /// Test doubles may override native methods for lifecycle verification.
 pub trait RuntimePreview: Send + Sync {
-    /// Exact canonical-origin → binding mapping (`Some` for an endpoint
-    /// `runtime_origin` or a declared `runtime_agents` origin), or
-    /// `None` when the origin is not an explicitly trusted binding.
-    fn mapped<'a>(
-        &'a self,
-        canonical_origin: &'a str,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<Option<RuntimeMapping>>> + Send + 'a>,
-    >;
     /// Readiness check on the shared desktop through the mapped
     /// endpoint — never a provisioning operation.
     #[cfg(test)]
@@ -84,9 +72,10 @@ pub trait RuntimePreview: Send + Sync {
 struct Target {
     binding: Mutex<SessionBinding>,
     grant: Mutex<Option<SessionGrant>>,
-    /// Frozen mapped-preview binding captured at issue; `None` means
-    /// this target can never offer desktop preview.
-    desktop: Option<RuntimeMapping>,
+    /// Frozen mapped-preview binding captured at issue; `true` means
+    /// this target can offer desktop preview through the runtime's own
+    /// `runtime-mcp` admin API; `false` denies preview entirely.
+    desktop: bool,
     history_bootstrap: AtomicBool,
 }
 struct HistorySlot {
@@ -154,10 +143,10 @@ pub struct Connection {
     recovery: Recovery,
     cancel: watch::Sender<bool>,
     next_generation: AtomicU64,
-    /// Frozen at open from the verified target — `Some` means the
+    /// Frozen at open from the verified target — `true` means the
     /// only route a live session's preview may ever use (the runtime's
-    /// own `runtime-mcp` admin API); `None` denies preview entirely.
-    desktop_route: Option<RuntimeMapping>,
+    /// own `runtime-mcp` admin API); `false` denies preview entirely.
+    desktop_route: bool,
     desktop_enabled: AtomicBool,
     selected_desktop: Mutex<Option<art_term_core::instance_mcp::DesktopProfile>>,
     preview_cancel: watch::Sender<u64>,
@@ -298,7 +287,6 @@ pub struct RuntimeOutput {
 pub async fn gui_runtime_sessions(
     hosts: State<'_, Arc<RuntimeHosts>>,
     sessions: State<'_, Arc<RuntimeSessions>>,
-    preview: State<'_, Arc<dyn RuntimePreview>>,
     id: String,
     expected_revision: u64,
 ) -> Result<HostDto, HostError> {
@@ -319,23 +307,15 @@ pub async fn gui_runtime_sessions(
             .map(|item| item.name.as_str())
             .collect::<Vec<_>>(),
     )?;
-    // Exact canonical-origin mapping only — an unmapped runtime Host
-    // simply reports no desktop availability (deny is the default).
-    let mapping = if let Some(local) = snapshot.profile.metadata.as_ref() {
-        art_term_core::runtime_preview::mapping_from_metadata(
-            &art_term_core::runtime_preview::resolve_metadata(
-                Some(local),
-                hosts.connections.as_ref(),
-                &snapshot.profile.base_url,
-            ),
-        )
-    } else {
-        preview
-            .mapped(&snapshot.profile.base_url)
-            .await
-            .ok()
-            .flatten()
-    };
+    // Exact persisted-metadata mapping only — the runtime-mcp route is
+    // bound solely by the Host's own `desktop_transport` metadata; an
+    // unmapped runtime Host simply reports no desktop availability
+    // (deny is the default).
+    let mapping = snapshot
+        .profile
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m.has_runtime_mcp());
     let mut targets = Vec::new();
     for item in &list.sessions {
         if item.alive
@@ -353,13 +333,13 @@ pub async fn gui_runtime_sessions(
                 .is_some_and(|names| names.contains(&item.name))
         {
             let binding = SessionBinding::from_list(snapshot.profile.clone(), &list, &item.name)?;
-            targets.push(sessions.issue(binding, None, item.attached, mapping.clone())?);
+            targets.push(sessions.issue(binding, None, item.attached, mapping)?);
         }
     }
     Ok(HostDto {
         id,
         label: snapshot.profile.name,
-        desktop_available: mapping.is_some(),
+        desktop_available: mapping,
         targets,
     })
 }
@@ -367,7 +347,6 @@ pub async fn gui_runtime_sessions(
 pub async fn gui_runtime_create_session(
     hosts: State<'_, Arc<RuntimeHosts>>,
     sessions: State<'_, Arc<RuntimeSessions>>,
-    preview: State<'_, Arc<dyn RuntimePreview>>,
     id: String,
     expected_revision: u64,
     name: String,
@@ -381,21 +360,11 @@ pub async fn gui_runtime_create_session(
     if !hosts.store()?.is_current(&snapshot.profile)? {
         return Err(ApiError::StateChanged.into());
     }
-    let mapping = if let Some(local) = snapshot.profile.metadata.as_ref() {
-        art_term_core::runtime_preview::mapping_from_metadata(
-            &art_term_core::runtime_preview::resolve_metadata(
-                Some(local),
-                hosts.connections.as_ref(),
-                &snapshot.profile.base_url,
-            ),
-        )
-    } else {
-        preview
-            .mapped(&snapshot.profile.base_url)
-            .await
-            .ok()
-            .flatten()
-    };
+    let mapping = snapshot
+        .profile
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m.has_runtime_mcp());
     sessions
         .issue(binding, Some(grant), false, mapping)
         .map_err(Into::into)
@@ -404,15 +373,13 @@ pub async fn gui_runtime_create_session(
 pub async fn gui_runtime_create_history_session(
     hosts: State<'_, Arc<RuntimeHosts>>,
     sessions: State<'_, Arc<RuntimeSessions>>,
-    preview: State<'_, Arc<dyn RuntimePreview>>,
     id: String,
     expected_revision: u64,
 ) -> Result<TargetDto, HostError> {
     let native_sessions = sessions.inner().clone();
     let raw = uuid::Uuid::new_v4().simple().to_string();
     let name = format!("th2-{}", &raw[..24]);
-    let target =
-        gui_runtime_create_session(hosts, sessions, preview, id, expected_revision, name).await?;
+    let target = gui_runtime_create_session(hosts, sessions, id, expected_revision, name).await?;
     let targets = native_sessions
         .targets
         .lock()
@@ -474,7 +441,11 @@ pub async fn gui_runtime_delete_session(
         return Err(ApiError::StateChanged.into());
     }
     hosts.admin()?.delete(&snapshot, &binding.name).await?;
-    sessions.targets.lock().map_err(|_| ApiError::Storage)?.remove(&target_id);
+    sessions
+        .targets
+        .lock()
+        .map_err(|_| ApiError::Storage)?
+        .remove(&target_id);
     Ok(())
 }
 #[tauri::command]

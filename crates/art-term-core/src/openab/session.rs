@@ -2,8 +2,8 @@
 use super::{
     api::{ApiError, SessionGrant, SessionList},
     profiles::{HostProfile, HostSnapshot},
-    secret::Secret,
 };
+use crate::secret::Secret;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,7 +38,7 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// field on the wire — so a binding pins only the profile revision, the
 /// name, and the generation observed at issue time. It is never claimed
 /// to prove continuity across a runtime incarnation.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionBinding {
     pub profile: HostProfile,
@@ -809,11 +809,12 @@ fn ws_error(error: tungstenite::Error) -> SessionError {
 }
 async fn connect(
     binding: &SessionBinding,
-    token: &super::secret::Secret,
+    token: &Secret,
     since: u64,
     connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<Socket, SessionError> {
-    let origin = super::profiles::canonical_origin(&binding.profile.base_url)?;
+    let origin = crate::model::canonical_origin(&binding.profile.base_url)
+        .map_err(|_| SessionError::Protocol)?;
     let mut url = url::Url::parse(&origin).map_err(|_| SessionError::Protocol)?;
     url.set_scheme("wss").map_err(|_| SessionError::Protocol)?;
     url.set_path(&format!("/pty/{}", binding.name));

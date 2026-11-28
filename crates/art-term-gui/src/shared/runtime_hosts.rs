@@ -1,12 +1,12 @@
 //! Native-only runtime Host management. No command returns a credential.
 
 use art_term_core::{
-    connections::Connections,
+    model::{Category, ConnectionKind, ConnectionMetadata},
     openab::{
         api::{AdminClient, ApiError},
         profiles::{HostProfile, HostStore},
-        secret::Secret,
     },
+    secret::{Secret, SecretError},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -15,9 +15,6 @@ use tauri::State;
 pub struct RuntimeHosts {
     pub store: Result<HostStore, ApiError>,
     pub admin: Result<AdminClient, ApiError>,
-    /// Immutable non-secret defaults, used only when a Host has no local
-    /// metadata. Matching requires the exact canonical origin.
-    pub connections: Option<Connections>,
     #[cfg(all(debug_assertions, feature = "openab-fixture"))]
     pub fixture_ca: Result<Option<Vec<u8>>, ApiError>,
 }
@@ -57,7 +54,7 @@ impl RuntimeHosts {
     pub async fn attach_token(
         &self,
         binding: art_term_core::openab::session::SessionBinding,
-        token: art_term_core::openab::secret::Secret,
+        token: art_term_core::secret::Secret,
         since: u64,
         generation: u64,
     ) -> Result<
@@ -107,8 +104,8 @@ pub struct HostInput {
     name: String,
     base_url: String,
     credential: String,
-    metadata: Option<art_term_core::connections::ConnectionMetadata>,
-    category: Option<art_term_core::connections::Category>,
+    metadata: Option<ConnectionMetadata>,
+    category: Option<Category>,
     display_name: Option<String>,
 }
 
@@ -126,6 +123,11 @@ pub struct HostTest {
 pub struct HostError {
     kind: ApiError,
     message: &'static str,
+}
+impl From<SecretError> for HostError {
+    fn from(kind: SecretError) -> Self {
+        Self::from(ApiError::from(kind))
+    }
 }
 impl From<ApiError> for HostError {
     fn from(kind: ApiError) -> Self {
@@ -195,8 +197,9 @@ pub fn load_fixture_ca() -> Result<Option<Vec<u8>>, ApiError> {
     Ok(Some(std::fs::read(path).map_err(|_| ApiError::Storage)?))
 }
 
-/// Safe saved-profile DTO with local metadata overriding exact-origin
-/// catalog defaults. No credential is returned.
+/// Safe saved-profile DTO. Persisted metadata is the only capability
+/// source — the retired runtime catalog has no fallback. No credential
+/// is returned.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeHostDto {
@@ -205,36 +208,19 @@ pub struct RuntimeHostDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    agent_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     agent_tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
 }
 impl RuntimeHostDto {
-    fn resolved(profile: HostProfile, connections: Option<&Connections>) -> Self {
-        let metadata = art_term_core::runtime_preview::resolve_metadata(
-            profile.metadata.as_ref(),
-            connections,
-            &profile.base_url,
-        );
-        let agent = if metadata.category == art_term_core::connections::Category::Agent {
-            connections.and_then(|c| c.connection(&profile.base_url))
-        } else {
-            None
-        };
+    fn resolved(profile: HostProfile) -> Self {
+        let metadata = profile.metadata.clone().unwrap_or_default();
         Self {
-            category: Some(
-                if metadata.category == art_term_core::connections::Category::Agent {
-                    "agent"
-                } else {
-                    "host"
-                },
-            ),
-            agent_id: agent.map(|a| a.id.clone()),
-            agent_name: None,
+            category: Some(if metadata.category == Category::Agent {
+                "agent"
+            } else {
+                "host"
+            }),
             agent_tool: metadata
                 .display_name
                 .clone()
@@ -254,7 +240,7 @@ pub async fn gui_runtime_hosts(state: State<'_, Arc<RuntimeHosts>>) -> Reply<Vec
             .store()?
             .list()?
             .into_iter()
-            .map(|profile| RuntimeHostDto::resolved(profile, hosts.connections.as_ref()))
+            .map(|profile| RuntimeHostDto::resolved(profile))
             .collect())
     })
     .await
@@ -300,7 +286,6 @@ pub async fn gui_runtime_save_host(
             input.metadata = Some(category_metadata(
                 category,
                 profile.as_ref(),
-                hosts.connections.as_ref(),
                 &input.base_url,
             )?);
         }
@@ -324,7 +309,9 @@ pub async fn gui_runtime_save_host(
                 return Err(ApiError::Protocol);
             }
             metadata.display_name = Some(name.trim().to_owned()).filter(|v| !v.is_empty());
-            metadata.validate().map_err(|_| ApiError::Protocol)?;
+            metadata
+                .normalize_and_validate()
+                .map_err(|_| ApiError::Protocol)?;
             input.metadata = Some(metadata);
         }
         let profile = match (input.id, input.expected_revision) {
@@ -344,10 +331,7 @@ pub async fn gui_runtime_save_host(
             )?,
             _ => return Err(ApiError::StateChanged),
         };
-        Ok(RuntimeHostDto::resolved(
-            profile,
-            hosts.connections.as_ref(),
-        ))
+        Ok(RuntimeHostDto::resolved(profile))
     })
     .await
     .map_err(|_| HostError::from(ApiError::StateChanged))?
@@ -355,17 +339,14 @@ pub async fn gui_runtime_save_host(
 }
 
 fn category_metadata(
-    category: art_term_core::connections::Category,
+    category: Category,
     existing: Option<&HostProfile>,
-    connections: Option<&Connections>,
     origin: &str,
-) -> Result<art_term_core::connections::ConnectionMetadata, ApiError> {
-    let origin = art_term_core::openab::profiles::canonical_origin(origin)?;
-    let mut metadata = art_term_core::runtime_preview::resolve_metadata(
-        existing.and_then(|p| p.metadata.as_ref()),
-        connections,
-        &origin,
-    );
+) -> Result<ConnectionMetadata, ApiError> {
+    art_term_core::model::canonical_origin(origin)?;
+    let mut metadata = existing
+        .and_then(|p| p.metadata.clone())
+        .unwrap_or_default();
     metadata.category = category;
     Ok(metadata)
 }
@@ -373,7 +354,7 @@ fn category_metadata(
 #[tauri::command]
 pub async fn gui_runtime_reorder_connections(
     state: State<'_, Arc<RuntimeHosts>>,
-    kind: art_term_core::openab::profiles::ConnectionKind,
+    kind: ConnectionKind,
     expected_ids: Vec<String>,
     ordered_ids: Vec<String>,
 ) -> Reply<()> {
@@ -456,10 +437,8 @@ mod tests {
         );
     }
     #[test]
-    fn category_update_preserves_local_and_exact_origin_catalog_capabilities() {
-        use art_term_core::connections::{
-            Category, CodingCli, Connection, ConnectionMetadata, DesktopTransport,
-        };
+    fn category_update_preserves_local_metadata_without_catalog() {
+        use art_term_core::model::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
         let capabilities = ConnectionMetadata {
             display_name: None,
             category: Category::Agent,
@@ -471,16 +450,6 @@ mod tests {
                 args: vec![],
             }),
         };
-        let catalog = Connections {
-            generation: "fixture".into(),
-            connections: vec![Connection {
-                id: "fixture".into(),
-                name: "Fixture".into(),
-                openab_pty_url: "https://fixture.test/".into(),
-                metadata: capabilities.clone(),
-            }],
-            migration_warnings: vec![],
-        };
         let mut profile = HostProfile {
             id: "fixture".into(),
             revision: 7,
@@ -489,37 +458,27 @@ mod tests {
             credential_present: true,
             metadata: None,
         };
+        // No persisted metadata and no catalog: capabilities stay default.
         for existing in [None, Some(&profile)] {
-            let changed = category_metadata(
-                Category::Host,
-                existing,
-                Some(&catalog),
-                "https://fixture.test:443/",
-            )
-            .unwrap();
+            let changed =
+                category_metadata(Category::Host, existing, "https://fixture.test:443/").unwrap();
             assert_eq!(changed.category, Category::Host);
-            assert_eq!(changed.desktop_transport, capabilities.desktop_transport);
-            assert_eq!(changed.coding_cli, capabilities.coding_cli);
+            assert!(changed.desktop_transport.is_none());
+            assert!(changed.coding_cli.is_none());
         }
-        let moved = category_metadata(
-            Category::Agent,
-            Some(&profile),
-            Some(&catalog),
-            "https://other.test",
-        )
-        .unwrap();
-        assert!(moved.desktop_transport.is_none());
-        assert!(moved.coding_cli.is_none());
         profile.metadata = Some(capabilities.clone());
-        let local = category_metadata(
-            Category::Host,
-            Some(&profile),
-            Some(&catalog),
-            "https://other.test",
-        )
-        .unwrap();
+        // Persisted metadata wins over the requested category flip and
+        // survives an origin change — only `category` is overridden.
+        let local =
+            category_metadata(Category::Host, Some(&profile), "https://other.test").unwrap();
+        assert_eq!(local.category, Category::Host);
         assert_eq!(local.desktop_transport, capabilities.desktop_transport);
         assert_eq!(local.coding_cli, capabilities.coding_cli);
+        let agent =
+            category_metadata(Category::Agent, Some(&profile), "https://other.test").unwrap();
+        assert_eq!(agent.category, Category::Agent);
+        assert_eq!(agent.desktop_transport, capabilities.desktop_transport);
+        assert!(category_metadata(Category::Host, None, "not-a-url").is_err());
         let input: HostInput = serde_json::from_value(serde_json::json!({ "name":"Fixture", "baseUrl":"https://fixture.test", "credential":"fixture", "category":"agent" })).unwrap();
         assert_eq!(input.category, Some(Category::Agent));
     }
@@ -537,18 +496,12 @@ mod tests {
             credential_present: true,
             metadata: input.metadata,
         };
-        let dto = serde_json::to_value(RuntimeHostDto::resolved(profile.clone(), None)).unwrap();
+        assert!(profile.metadata.as_ref().unwrap().has_runtime_mcp());
+        let dto = serde_json::to_value(RuntimeHostDto::resolved(profile.clone())).unwrap();
         assert_eq!(dto["category"], "agent");
         assert_eq!(dto["name"], "Local name");
         assert_eq!(dto["revision"], 7);
         assert!(dto.get("credential").is_none());
-        let metadata = art_term_core::runtime_preview::resolve_metadata(
-            profile.metadata.as_ref(),
-            None,
-            &profile.base_url,
-        );
-        let mapping = art_term_core::runtime_preview::mapping_from_metadata(&metadata);
-        assert!(mapping.is_some());
         assert!(serde_json::to_value(dto)
             .unwrap()
             .get("codingCli")

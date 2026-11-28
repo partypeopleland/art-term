@@ -16,12 +16,6 @@ pub struct SessionDto {
     pub label: String,
     pub remote_session: String,
 }
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutputDto {
-    pub bytes: Vec<u8>,
-    pub exit_code: Option<i32>,
-}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

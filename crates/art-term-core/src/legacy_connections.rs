@@ -1,6 +1,9 @@
-//! Bounded runtime catalog with migration-only legacy endpoint inputs.
+//! Bounded legacy catalog parser — schema v2/v3/v4 migration input only.
+//! Shared domain types live in `crate::model`; this module is `pub(crate)`
+//! and exists solely so `HostStore` can migrate old connection files.
+use crate::model::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
 use anyhow::{bail, ensure, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashSet;
 
 /// Whole-file byte bound from the schema contract.
@@ -25,44 +28,6 @@ fn valid_display(s: &str, max: usize) -> bool {
     !t.is_empty() && t.chars().count() <= max && !s.chars().any(char::is_control)
 }
 
-/// Non-secret metadata shared by catalog entries and persisted Hosts.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct CodingCli {
-    pub id: String,
-    pub name: String,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
-impl CodingCli {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            valid_id(&self.id) && valid_display(&self.name, 80),
-            "invalid coding CLI identity"
-        );
-        ensure!(
-            !self.command.is_empty()
-                && self.command.len() <= 256
-                && !self.command.starts_with('-')
-                && !self.command.chars().any(char::is_control),
-            "invalid coding CLI command"
-        );
-        ensure!(
-            self.args.len() <= 32
-                && self
-                    .args
-                    .iter()
-                    .all(|a| a.len() <= 1024 && !a.chars().any(char::is_control)),
-            "invalid coding CLI args"
-        );
-        ensure!(
-            self.command.len() + self.args.iter().map(String::len).sum::<usize>() <= 8192,
-            "coding CLI exceeds bounds"
-        );
-        Ok(())
-    }
-}
 fn legacy_cli(value: Option<String>) -> Option<CodingCli> {
     value.map(|_| CodingCli {
         id: "codex".into(),
@@ -71,78 +36,23 @@ fn legacy_cli(value: Option<String>) -> Option<CodingCli> {
         args: vec!["--yolo".into()],
     })
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Category {
-    Host,
-    Agent,
-}
-/// Frozen desktop transport for a runtime origin. The only supported
-/// route is the runtime Host's own authenticated `runtime-mcp` admin
-/// API — there is deliberately no SSH fallback. Unknown wire values
-/// are rejected at the deserialization boundary.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum DesktopTransport {
-    #[serde(rename = "runtime-mcp")]
-    RuntimeMcp,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ConnectionMetadata {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    pub category: Category,
-    #[serde(default)]
-    pub desktop_transport: Option<DesktopTransport>,
-    #[serde(default)]
-    pub coding_cli: Option<CodingCli>,
-}
-impl Default for ConnectionMetadata {
-    fn default() -> Self {
-        Self {
-            display_name: None,
-            category: Category::Host,
-            desktop_transport: None,
-            coding_cli: None,
-        }
-    }
-}
-impl ConnectionMetadata {
-    pub fn normalize_display_name(&mut self) {
-        self.display_name = self
-            .display_name
-            .take()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
-    }
-    pub fn validate(&self) -> Result<()> {
-        if let Some(name) = &self.display_name {
-            ensure!(
-                name.chars().count() <= 20 && !name.chars().any(char::is_control),
-                "invalid display name"
-            );
-        }
-        if let Some(cli) = &self.coding_cli {
-            cli.validate()?;
-        }
-        Ok(())
-    }
+#[derive(Clone, Debug)]
+pub(crate) struct Connection {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) openab_pty_url: String,
+    pub(crate) metadata: ConnectionMetadata,
 }
 #[derive(Clone, Debug)]
-pub struct Connection {
-    pub id: String,
-    pub name: String,
-    pub openab_pty_url: String,
-    pub metadata: ConnectionMetadata,
-}
-#[derive(Clone, Debug)]
-pub struct Connections {
-    pub generation: String,
-    pub connections: Vec<Connection>,
-    pub migration_warnings: Vec<String>,
+#[allow(dead_code)] // generation/migration_warnings serve the migration tests only.
+pub(crate) struct Connections {
+    pub(crate) generation: String,
+    pub(crate) connections: Vec<Connection>,
+    pub(crate) migration_warnings: Vec<String>,
 }
 impl Connections {
-    pub fn connection(&self, openab_pty_url: &str) -> Option<&Connection> {
+    #[allow(dead_code)] // exercised by the migration contract tests only.
+    pub(crate) fn connection(&self, openab_pty_url: &str) -> Option<&Connection> {
         self.connections
             .iter()
             .find(|c| c.openab_pty_url == openab_pty_url)
@@ -249,7 +159,7 @@ fn line_col(source: &str, offset: usize) -> (usize, usize) {
 /// Parse and fully validate a connections source. Returns a clear error
 /// for every contract violation — callers must surface it, never fall
 /// back to any built-in catalog.
-pub fn parse(source: &str) -> Result<Connections> {
+pub(crate) fn parse(source: &str) -> Result<Connections> {
     ensure!(
         source.len() <= SOURCE_MAX_BYTES,
         "connections file exceeds 1 MiB"
@@ -302,19 +212,19 @@ fn parse_v4(raw: RawFile, source: &str) -> Result<Connections> {
             "invalid or duplicate connection id"
         );
         ensure!(valid_display(&c.name, 80), "invalid connection name");
-        let origin = crate::openab::profiles::canonical_origin(&c.openab_pty_url)
+        let origin = crate::model::canonical_origin(&c.openab_pty_url)
             .map_err(|_| anyhow::anyhow!("invalid openab_pty_url"))?;
         ensure!(
             origins.insert(origin.clone()),
             "duplicate connection origin"
         );
-        let metadata = ConnectionMetadata {
+        let mut metadata = ConnectionMetadata {
             display_name: c.display_name,
             category: c.category,
             desktop_transport: c.desktop_transport,
             coding_cli: c.coding_cli,
         };
-        metadata.validate()?;
+        metadata.normalize_and_validate()?;
         connections.push(Connection {
             id: c.id,
             name: c.name.trim().into(),
@@ -417,7 +327,7 @@ fn finish(
             .runtime_origin
             .as_ref()
             .map(|origin| {
-                crate::openab::profiles::canonical_origin(origin)
+                crate::model::canonical_origin(origin)
                     .map_err(|_| anyhow::anyhow!("invalid endpoint runtime_origin"))
             })
             .transpose()?;
@@ -458,7 +368,7 @@ fn finish(
         );
         ensure!(valid_display(&a.name, 80), "invalid runtime agent name");
         ensure!(valid_display(&a.tool, 32), "invalid runtime agent tool");
-        let origin = crate::openab::profiles::canonical_origin(&a.origin)
+        let origin = crate::model::canonical_origin(&a.origin)
             .map_err(|_| anyhow::anyhow!("invalid runtime agent origin"))?;
         ensure!(
             runtime_origins.insert(origin.clone()),
@@ -603,7 +513,7 @@ coding_cli = { id = "another", name = "Another CLI", command = "another-cli", ar
                 &format!(r#"name = "{}""#, "x".repeat(81)),
             ),
             format!("{UNIFIED}\npassword = \"not-public\""),
-            format!("schema_version = 4\nruntime_agents = []\nconnections = []"),
+            "schema_version = 4\nruntime_agents = []\nconnections = []".to_owned(),
             "schema_version = 4".into(),
         ] {
             assert!(parse(&source).is_err(), "accepted invalid schema4");
@@ -707,7 +617,6 @@ coding_cli = "codex"
     fn ssh_only_endpoint_warns_without_rejecting_valid_runtime() {
         let source = format!("{}\n{}", CONTRACT, endpoint_table("orphan", ""));
         let parsed = parse(&source).unwrap();
-        assert_eq!(parsed.connections.len(), 2);
         assert_eq!(parsed.connections.len(), 2);
         assert!(parsed.migration_warnings[0].contains("桌面不可用"));
     }

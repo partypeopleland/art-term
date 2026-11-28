@@ -1,7 +1,10 @@
 use super::{
     api::{AdminClient, ApiError},
-    profiles::{canonical_origin, HostStore},
-    secret::{CredentialCipher, CredentialContext, Secret},
+    profiles::HostStore,
+};
+use crate::{
+    model::canonical_origin,
+    secret::{CredentialCipher, CredentialContext, Secret, SecretError},
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -9,7 +12,7 @@ use std::sync::Arc;
 /// Deliberately test-only reversible cipher, never compiled into production.
 struct FixtureCipher;
 impl CredentialCipher for FixtureCipher {
-    fn seal(&self, secret: &Secret, ctx: &CredentialContext) -> Result<Vec<u8>, ApiError> {
+    fn seal(&self, secret: &Secret, ctx: &CredentialContext) -> Result<Vec<u8>, SecretError> {
         let mut tag = Sha256::new();
         tag.update(ctx.authenticated_bytes());
         tag.update(secret.expose());
@@ -17,16 +20,16 @@ impl CredentialCipher for FixtureCipher {
         bytes.extend(secret.expose().bytes().map(|b| b ^ 0xa5));
         Ok(bytes)
     }
-    fn unseal(&self, bytes: &[u8], ctx: &CredentialContext) -> Result<Secret, ApiError> {
+    fn unseal(&self, bytes: &[u8], ctx: &CredentialContext) -> Result<Secret, SecretError> {
         if bytes.len() < 32 {
-            return Err(ApiError::Storage);
+            return Err(SecretError::Storage);
         }
         let secret = Secret::new(
             String::from_utf8(bytes[32..].iter().map(|b| b ^ 0xa5).collect())
-                .map_err(|_| ApiError::Storage)?,
+                .map_err(|_| SecretError::Storage)?,
         )?;
         if self.seal(&secret, ctx)? != bytes {
-            return Err(ApiError::Storage);
+            return Err(SecretError::Storage);
         }
         Ok(secret)
     }
@@ -120,7 +123,7 @@ fn crud_reload_origin_and_revision_binding() {
 }
 #[test]
 fn metadata_restart_legacy_credential_and_revision_continuity() {
-    use crate::{connections::*, runtime_preview::*};
+    use crate::model::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hosts.json");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
@@ -177,16 +180,14 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
     let snapshot = restarted.snapshot(&p.id).unwrap();
     assert_eq!(snapshot.profile, next);
     assert_eq!(snapshot.credential.expose(), secret().expose());
-    let catalog = crate::connections::parse(crate::connections::tests::UNIFIED).unwrap();
-    let resolved = resolve_metadata(
-        snapshot.profile.metadata.as_ref(),
-        Some(&catalog),
-        &p.base_url,
-    );
-    assert_eq!(resolved, metadata); // catalog Host overridden by persisted Agent.
-    let without_catalog = resolve_metadata(snapshot.profile.metadata.as_ref(), None, &p.base_url);
-    let frozen = mapping_from_metadata(&without_catalog);
-    assert!(frozen.is_some());
+    // Persisted metadata is the only source now that the runtime
+    // catalog is retired — it survives restart unchanged.
+    assert!(snapshot
+        .profile
+        .metadata
+        .as_ref()
+        .unwrap()
+        .has_runtime_mcp());
     assert_eq!(
         next.metadata
             .as_ref()
@@ -207,13 +208,17 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
             Some(ConnectionMetadata::default()),
         )
         .unwrap();
-    assert!(mapping_from_metadata(&resolve_metadata(
-        disabled.metadata.as_ref(),
-        Some(&catalog),
-        &p.base_url
-    ))
-    .is_none());
-    assert!(frozen.is_some()); // snapshot stays frozen.
+    assert!(!disabled
+        .metadata
+        .as_ref()
+        .unwrap_or(&ConnectionMetadata::default())
+        .has_runtime_mcp());
+    assert!(snapshot
+        .profile
+        .metadata
+        .as_ref()
+        .unwrap()
+        .has_runtime_mcp()); // snapshot stays frozen.
     let raw = std::fs::read(&path).unwrap();
     let mut invalid = metadata;
     invalid
@@ -274,9 +279,9 @@ fn failed_windows_replace_preserves_disk_and_memory() {
             "Changed".into(),
             p.base_url.clone(),
             None,
-            Some(crate::connections::ConnectionMetadata {
+            Some(crate::model::ConnectionMetadata {
                 display_name: None,
-                category: crate::connections::Category::Agent,
+                category: crate::model::Category::Agent,
                 ..Default::default()
             })
         )
@@ -1688,29 +1693,28 @@ fn standalone_desktop_token_context_and_host_import_preserve_the_catalog() {
 
 #[test]
 fn connection_display_name_accepts_chinese_and_bounds_characters() {
-    let metadata: crate::connections::ConnectionMetadata =
+    let mut metadata: crate::model::ConnectionMetadata =
         serde_json::from_value(serde_json::json!({
             "category": "agent", "display_name": "開發助手"
         }))
         .expect("Chinese display names must be accepted independently of CLI commands");
-    metadata.validate().unwrap();
-    let long: crate::connections::ConnectionMetadata = serde_json::from_value(serde_json::json!({
+    metadata.normalize_and_validate().unwrap();
+    let mut long: crate::model::ConnectionMetadata = serde_json::from_value(serde_json::json!({
         "category": "agent", "display_name": "字".repeat(21)
     }))
     .unwrap();
-    assert!(long.validate().is_err());
-    let boundary: crate::connections::ConnectionMetadata =
+    assert!(long.normalize_and_validate().is_err());
+    let mut boundary: crate::model::ConnectionMetadata =
         serde_json::from_value(serde_json::json!({
             "category": "agent", "display_name": "字".repeat(20)
         }))
         .unwrap();
-    boundary.validate().unwrap();
+    boundary.normalize_and_validate().unwrap();
 }
 
 #[test]
 fn connection_order_is_persistent_bounded_and_keeps_credentials() {
-    use super::profiles::ConnectionKind;
-    use crate::connections::{Category, ConnectionMetadata};
+    use crate::model::{Category, ConnectionKind, ConnectionMetadata};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
@@ -1772,7 +1776,7 @@ fn connection_order_is_persistent_bounded_and_keeps_credentials() {
 #[test]
 fn connection_alias_roundtrip_defaults_and_transfer_order() {
     use super::profiles::{ExportSelection, ImportAction, ImportSelection, TransferKind};
-    use crate::connections::ConnectionMetadata;
+    use crate::model::ConnectionMetadata;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
@@ -1869,7 +1873,8 @@ fn connection_alias_roundtrip_defaults_and_transfer_order() {
 
 #[test]
 fn screen_order_preserves_tokens_and_export_order() {
-    use super::profiles::{ConnectionKind, ExportSelection, TransferKind};
+    use super::profiles::{ExportSelection, TransferKind};
+    use crate::model::ConnectionKind;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();

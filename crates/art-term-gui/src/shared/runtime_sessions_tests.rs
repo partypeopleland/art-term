@@ -64,14 +64,6 @@ fn preview_ownership_is_revision_scoped_and_capacity_refuses_untracked_create() 
 }
 struct GuardedPreview;
 impl RuntimePreview for GuardedPreview {
-    fn mapped<'a>(
-        &'a self,
-        origin: &'a str,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<Option<RuntimeMapping>>> + Send + 'a>,
-    > {
-        FakePreview.mapped(origin)
-    }
     fn enable<'a>(
         &'a self,
         _: &'a str,
@@ -104,14 +96,6 @@ impl RuntimePreview for FakePreview {
         self.screenshot("native")
     }
 
-    fn mapped<'a>(
-        &'a self,
-        _origin: &'a str,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<Option<RuntimeMapping>>> + Send + 'a>,
-    > {
-        Box::pin(async { Ok(None) })
-    }
     fn enable<'a>(
         &'a self,
         endpoint: &'a str,
@@ -143,7 +127,7 @@ impl RuntimePreview for FakePreview {
     }
 }
 /// Lifecycle route-seam fixture. Enrollment tests must install a real live handle.
-fn fake_connection(sessions: &RuntimeSessions, route: Option<RuntimeMapping>) -> String {
+fn fake_connection(sessions: &RuntimeSessions, route: bool) -> String {
     let id = sessions.id("session");
     let (cancel, _) = watch::channel(false);
     sessions.sessions.lock().unwrap().insert(
@@ -175,7 +159,7 @@ fn fake_connection(sessions: &RuntimeSessions, route: Option<RuntimeMapping>) ->
 #[tokio::test]
 async fn native_uncertain_without_helper_blocks_successive_user_input_but_not_protocol_route() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, None);
+    let id = fake_connection(&sessions, false);
     let connection = sessions.connection(&id).unwrap();
     connection.native_enabled.store(true, Ordering::SeqCst);
     connection.native_uncertain.store(true, Ordering::SeqCst);
@@ -199,7 +183,7 @@ async fn native_uncertain_without_helper_blocks_successive_user_input_but_not_pr
 #[tokio::test]
 async fn legacy_non_history_session_does_not_enable_native_input_fence() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, None);
+    let id = fake_connection(&sessions, false);
     assert!(matches!(
         sessions
             .history_request(&fake_hosts(), &id, HistoryRequest::Scroll { lines: 0 })
@@ -225,7 +209,6 @@ fn fake_hosts() -> RuntimeHosts {
     RuntimeHosts {
         store: Err(ApiError::Storage),
         admin: Err(ApiError::Storage),
-        connections: None,
         #[cfg(all(debug_assertions, feature = "openab-fixture"))]
         fixture_ca: Ok(None),
     }
@@ -233,34 +216,42 @@ fn fake_hosts() -> RuntimeHosts {
 #[test]
 fn repeated_list_reuses_target_without_cumulative_capacity_failure() {
     let sessions = RuntimeSessions::default();
-    let initial = sessions.issue(binding(), None, false, None).unwrap().id;
+    let initial = sessions.issue(binding(), None, false, false).unwrap().id;
     for generation in 2..=1024 {
         let mut current = binding();
         current.generation = generation;
         assert_eq!(
-            sessions.issue(current, None, true, None).unwrap().id,
+            sessions.issue(current, None, true, false).unwrap().id,
             initial
         );
     }
     assert_eq!(sessions.targets.lock().unwrap().len(), 1);
     assert_eq!(
-        sessions.targets.lock().unwrap()[&initial].binding.lock().unwrap().generation,
+        sessions.targets.lock().unwrap()[&initial]
+            .binding
+            .lock()
+            .unwrap()
+            .generation,
         1024
     );
     // A list started before the latest renew must not roll the target back.
-    sessions.issue(binding(), None, true, None).unwrap();
+    sessions.issue(binding(), None, true, false).unwrap();
     assert_eq!(
-        sessions.targets.lock().unwrap()[&initial].binding.lock().unwrap().generation,
+        sessions.targets.lock().unwrap()[&initial]
+            .binding
+            .lock()
+            .unwrap()
+            .generation,
         1024
     );
 }
 #[test]
 fn replacement_invalidates_old_target_and_missing_sessions_are_pruned() {
     let sessions = RuntimeSessions::default();
-    let old = sessions.issue(binding(), None, false, None).unwrap().id;
+    let old = sessions.issue(binding(), None, false, false).unwrap().id;
     let mut replacement = binding();
     replacement.profile.revision += 1;
-    let new = sessions.issue(replacement, None, false, None).unwrap().id;
+    let new = sessions.issue(replacement, None, false, false).unwrap().id;
     assert_ne!(old, new);
     assert!(!sessions.targets.lock().unwrap().contains_key(&old));
     sessions.prune_list(&binding().profile, &[]).unwrap();
@@ -269,22 +260,20 @@ fn replacement_invalidates_old_target_and_missing_sessions_are_pruned() {
 #[test]
 fn mapped_issue_freezes_desktop_binding_and_unmapped_denies() {
     let sessions = RuntimeSessions::default();
-    let dto = sessions
-        .issue(binding(), None, false, Some(RuntimeMapping))
-        .unwrap();
+    let dto = sessions.issue(binding(), None, false, true).unwrap();
     assert!(dto.desktop_available);
     // A re-issue with NO mapping keeps the frozen binding.
-    let same = sessions.issue(binding(), None, false, None).unwrap();
+    let same = sessions.issue(binding(), None, false, false).unwrap();
     assert_eq!(same.id, dto.id);
     assert!(same.desktop_available);
     let unmapped = RuntimeSessions::default();
-    let dto = unmapped.issue(binding(), None, false, None).unwrap();
+    let dto = unmapped.issue(binding(), None, false, false).unwrap();
     assert!(!dto.desktop_available);
 }
 #[tokio::test]
 async fn unmapped_session_desktop_and_screenshot_are_denied() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, None);
+    let id = fake_connection(&sessions, false);
     let preview = FakePreview;
     let hosts = fake_hosts();
     assert!(sessions.desktop(&hosts, &id, true, &preview).await.is_err());
@@ -293,7 +282,7 @@ async fn unmapped_session_desktop_and_screenshot_are_denied() {
 #[tokio::test]
 async fn mapped_session_enable_then_close_fences_late_calls() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, Some(RuntimeMapping));
+    let id = fake_connection(&sessions, true);
     let preview = FakePreview;
     let hosts = fake_hosts();
     let state = sessions.desktop(&hosts, &id, true, &preview).await.unwrap();
@@ -311,7 +300,7 @@ async fn mapped_session_enable_then_close_fences_late_calls() {
 #[tokio::test]
 async fn disable_is_local_only_and_screenshot_requires_enabled() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, Some(RuntimeMapping));
+    let id = fake_connection(&sessions, true);
     let preview = FakePreview;
     let hosts = fake_hosts();
     assert!(sessions.screenshot(&hosts, &id, &preview).await.is_err());
@@ -327,7 +316,7 @@ async fn disable_is_local_only_and_screenshot_requires_enabled() {
 #[tokio::test]
 async fn native_route_fails_closed_without_endpoint_fallback() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, Some(RuntimeMapping));
+    let id = fake_connection(&sessions, true);
     let preview = GuardedPreview;
     let hosts = fake_hosts();
     // The native route binds to the live handle + HostStore only —
@@ -357,14 +346,6 @@ impl RuntimePreview for DelayedPreview {
         self.screenshot("native")
     }
 
-    fn mapped<'a>(
-        &'a self,
-        origin: &'a str,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<Option<RuntimeMapping>>> + Send + 'a>,
-    > {
-        FakePreview.mapped(origin)
-    }
     fn enable<'a>(
         &'a self,
         endpoint: &'a str,
@@ -387,7 +368,7 @@ impl RuntimePreview for DelayedPreview {
 async fn in_flight_screenshot_is_discarded_after_disable_or_close() {
     for close in [false, true] {
         let sessions = Arc::new(RuntimeSessions::default());
-        let id = fake_connection(&sessions, Some(RuntimeMapping));
+        let id = fake_connection(&sessions, true);
         let preview = Arc::new(DelayedPreview {
             started: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
@@ -420,14 +401,14 @@ async fn in_flight_screenshot_is_discarded_after_disable_or_close() {
 #[tokio::test]
 async fn shutdown_releases_all_targets() {
     let sessions = RuntimeSessions::default();
-    sessions.issue(binding(), None, false, None).unwrap();
+    sessions.issue(binding(), None, false, false).unwrap();
     sessions.shutdown().await;
     assert!(sessions.targets.lock().unwrap().is_empty());
 }
 #[tokio::test]
 async fn mapped_session_rejects_absent_handle_before_io() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, Some(RuntimeMapping));
+    let id = fake_connection(&sessions, true);
     let hosts = fake_hosts();
     assert!(sessions
         .desktop(&hosts, &id, true, &GuardedPreview)
@@ -470,14 +451,6 @@ struct RouteCounters {
     endpoint: AtomicU64,
 }
 impl RuntimePreview for RouteCounters {
-    fn mapped<'a>(
-        &'a self,
-        origin: &'a str,
-    ) -> Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<Option<RuntimeMapping>>> + Send + 'a>,
-    > {
-        FakePreview.mapped(origin)
-    }
     fn enable<'a>(
         &'a self,
         _: &'a str,
@@ -515,7 +488,7 @@ impl RuntimePreview for RouteCounters {
 async fn native_errors_never_call_endpoint_provider() {
     let sessions = RuntimeSessions::default();
     let hosts = fake_hosts();
-    let id = fake_connection(&sessions, Some(RuntimeMapping));
+    let id = fake_connection(&sessions, true);
     let preview = RouteCounters {
         native: AtomicU64::new(0),
         endpoint: AtomicU64::new(0),
@@ -533,10 +506,8 @@ async fn native_errors_never_call_endpoint_provider() {
 #[test]
 fn mapped_snapshot_survives_reissue_with_a_different_mapping() {
     let sessions = RuntimeSessions::default();
-    let dto = sessions
-        .issue(binding(), None, false, Some(RuntimeMapping))
-        .unwrap();
-    sessions.issue(binding(), None, false, None).unwrap();
+    let dto = sessions.issue(binding(), None, false, true).unwrap();
+    sessions.issue(binding(), None, false, false).unwrap();
     let targets = sessions.targets.lock().unwrap();
-    assert!(targets[&dto.id].desktop.is_some());
+    assert!(targets[&dto.id].desktop);
 }
