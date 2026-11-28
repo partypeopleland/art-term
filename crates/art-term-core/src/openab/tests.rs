@@ -1713,6 +1713,74 @@ fn connection_display_name_accepts_chinese_and_bounds_characters() {
 }
 
 #[test]
+fn host_metadata_write_rejects_control_characters_in_display_name() {
+    use crate::model::ConnectionMetadata;
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        HostStore::load(dir.path().join("connections.toml"), Arc::new(FixtureCipher)).unwrap();
+    // Control characters must be rejected on the RAW value — trimming
+    // would otherwise silently strip them ("Agent\n" -> "Agent").
+    for bad in ["Agent\n", "\tDesk", "Bad\u{7}Name"] {
+        let metadata = ConnectionMetadata {
+            display_name: Some(bad.into()),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .add_with_metadata(
+                    "H".into(),
+                    "https://h.example/".into(),
+                    secret(),
+                    Some(metadata),
+                )
+                .is_err(),
+            "add accepted control characters: {bad:?}"
+        );
+    }
+    let host = store
+        .add_with_metadata("H".into(), "https://h.example/".into(), secret(), None)
+        .unwrap();
+    for bad in ["Agent\n", "\tDesk"] {
+        let metadata = ConnectionMetadata {
+            display_name: Some(bad.into()),
+            ..Default::default()
+        };
+        assert!(
+            store
+                .update_with_metadata(
+                    &host.id,
+                    host.revision,
+                    "H".into(),
+                    host.base_url.clone(),
+                    None,
+                    Some(metadata),
+                )
+                .is_err(),
+            "update accepted control characters: {bad:?}"
+        );
+    }
+    // Ordinary surrounding whitespace still trims and is accepted.
+    let padded = ConnectionMetadata {
+        display_name: Some(" Agent ".into()),
+        ..Default::default()
+    };
+    let updated = store
+        .update_with_metadata(
+            &host.id,
+            host.revision,
+            "H".into(),
+            host.base_url.clone(),
+            None,
+            Some(padded),
+        )
+        .unwrap();
+    assert_eq!(
+        updated.metadata.as_ref().unwrap().display_name.as_deref(),
+        Some("Agent")
+    );
+}
+
+#[test]
 fn persisted_padded_display_name_is_rejected_on_load() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");

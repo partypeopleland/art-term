@@ -117,7 +117,9 @@ pub fn validate_session_name(name: &str) -> Result<(), ValidationError> {
     }
 }
 
-/// Strict lowercase canonical UUID — the only accepted Host/Screen id form.
+/// Strict lowercase canonical UUID form check (`Uuid::to_string`
+/// round-trip). This is a spelling predicate only — callers decide
+/// which id forms each store accepts.
 pub fn is_canonical_uuid(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)
 }
@@ -238,9 +240,17 @@ impl ConnectionMetadata {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
     }
-    /// Write-path entry: normalize user input first, then validate —
-    /// matching the historical add/update order.
+    /// Write-path entry: reject control characters on the RAW value
+    /// first (trim would silently strip `\n`/`\t`), then normalize and
+    /// validate — matching the historical add/update order exactly.
     pub fn normalize_and_validate(&mut self) -> Result<(), ValidationError> {
+        if self
+            .display_name
+            .as_ref()
+            .is_some_and(|v| v.chars().any(char::is_control))
+        {
+            return Err(ValidationError::InvalidProfileName);
+        }
         self.normalize_display_name();
         self.validate()
     }
