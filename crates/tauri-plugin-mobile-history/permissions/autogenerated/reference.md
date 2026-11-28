@@ -54,32 +54,6 @@ Denies the close command without any pre-configured scope.
 <tr>
 <td>
 
-`mobile-history:allow-installApk`
-
-</td>
-<td>
-
-Enables the installApk command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
-`mobile-history:deny-installApk`
-
-</td>
-<td>
-
-Denies the installApk command without any pre-configured scope.
-
-</td>
-</tr>
-
-<tr>
-<td>
-
 `mobile-history:allow-keyboardStatus`
 
 </td>
@@ -307,6 +281,32 @@ Enables the update command without any pre-configured scope.
 <td>
 
 Denies the update command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile-history:allow-installApk`
+
+</td>
+<td>
+
+Enables the installApk command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`mobile-history:deny-installApk`
+
+</td>
+<td>
+
+Denies the installApk command without any pre-configured scope.
 
 </td>
 </tr>

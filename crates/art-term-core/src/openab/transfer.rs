@@ -317,9 +317,8 @@ impl Payload {
             if !origins.insert(e.origin.clone()) {
                 return Err(ApiError::Protocol);
             }
-            e.metadata
-                .normalize_and_validate()
-                .map_err(|_| ApiError::Protocol)?;
+            e.metadata.validate().map_err(|_| ApiError::Protocol)?;
+            e.metadata.normalize_display_name();
             size += e.name.len()
                 + e.origin.len()
                 + serde_json::to_vec(&Metadata::from(&e.metadata))

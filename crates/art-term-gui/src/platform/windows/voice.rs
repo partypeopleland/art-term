@@ -6,9 +6,7 @@
 
 use crate::voice_dto::{VoiceAckDto, VoiceEventDto, VoicePermissionDto, VoiceStatusDto};
 use crate::voice_text::{append_segment, display_text};
-use robius_speech::{
-    NativeSpeechEvent, NativeSpeechOptions, NativeSpeechSession, SpeechError, SpeechErrorKind,
-};
+use robius_speech::{NativeSpeechEvent, NativeSpeechOptions, NativeSpeechSession, SpeechError, SpeechErrorKind};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{AppHandle, Emitter, State};
@@ -37,9 +35,7 @@ pub struct VoiceSessions {
 
 impl VoiceSessions {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<Mutex<ActiveSession>>>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn find(&self, session_id: &str) -> Option<Arc<Mutex<ActiveSession>>> {
@@ -65,14 +61,7 @@ impl VoiceSessions {
     }
 }
 
-fn emit(
-    app: &AppHandle,
-    session_id: &str,
-    kind: &str,
-    state: Option<&str>,
-    text: Option<String>,
-    error: Option<String>,
-) {
+fn emit(app: &AppHandle, session_id: &str, kind: &str, state: Option<&str>, text: Option<String>, error: Option<String>) {
     let _ = app.emit(
         EVENT_NAME,
         VoiceEventDto {
@@ -86,17 +75,10 @@ fn emit(
 }
 
 fn lock_session(session: &Arc<Mutex<ActiveSession>>) -> MutexGuard<'_, ActiveSession> {
-    session
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    session.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn handle_event(
-    app: &AppHandle,
-    session_id: &str,
-    session: &Arc<Mutex<ActiveSession>>,
-    event: NativeSpeechEvent,
-) {
+fn handle_event(app: &AppHandle, session_id: &str, session: &Arc<Mutex<ActiveSession>>, event: NativeSpeechEvent) {
     match event {
         NativeSpeechEvent::Started => {
             emit(app, session_id, "state", Some("listening"), None, None);
@@ -132,14 +114,7 @@ fn handle_event(
                 let mut state = lock_session(session);
                 state.terminal = true;
             }
-            emit(
-                app,
-                session_id,
-                "error",
-                None,
-                None,
-                Some(speech_error_code(&error).to_string()),
-            );
+            emit(app, session_id, "error", None, None, Some(speech_error_code(&error).to_string()));
             emit(app, session_id, "state", Some("idle"), None, None);
         }
     }
@@ -167,12 +142,8 @@ struct Apartment;
 
 impl Apartment {
     fn new() -> Result<Self, SpeechError> {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|error| {
-            SpeechError::new(
-                SpeechErrorKind::Other,
-                format!("Could not initialize COM for speech status: {error}"),
-            )
-        })?;
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
+            .map_err(|error| SpeechError::new(SpeechErrorKind::Other, format!("Could not initialize COM for speech status: {error}")))?;
         Ok(Self)
     }
 }
@@ -187,9 +158,7 @@ fn probe_capabilities() -> Capabilities {
     std::thread::Builder::new()
         .name("voice-status".into())
         .spawn(|| {
-            let Ok(_apartment) = Apartment::new() else {
-                return Capabilities::default();
-            };
+            let Ok(_apartment) = Apartment::new() else { return Capabilities::default() };
             unsafe {
                 Capabilities {
                     recognizers: recognizers_available(),
@@ -207,15 +176,11 @@ unsafe fn recognizers_available() -> bool {
     unsafe {
         let Ok(category): Result<ISpObjectTokenCategory, _> =
             CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_INPROC_SERVER)
-        else {
-            return false;
-        };
+        else { return false };
         if category.SetId(SPCAT_RECOGNIZERS, false).is_err() {
             return false;
         }
-        let Ok(tokens) = category.EnumTokens(PCWSTR::null(), PCWSTR::null()) else {
-            return false;
-        };
+        let Ok(tokens) = category.EnumTokens(PCWSTR::null(), PCWSTR::null()) else { return false };
         let mut count = 0;
         tokens.GetCount(&mut count).is_ok() && count > 0
     }
@@ -230,19 +195,12 @@ unsafe fn recognizer_language_installed(locale: &str) -> bool {
         }
         let Ok(category): Result<ISpObjectTokenCategory, _> =
             CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_INPROC_SERVER)
-        else {
-            return false;
-        };
+        else { return false };
         if category.SetId(SPCAT_RECOGNIZERS, false).is_err() {
             return false;
         }
-        let attributes: Vec<u16> = format!("Language={language:x}")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let Ok(tokens) = category.EnumTokens(PCWSTR(attributes.as_ptr()), PCWSTR::null()) else {
-            return false;
-        };
+        let attributes: Vec<u16> = format!("Language={language:x}").encode_utf16().chain(Some(0)).collect();
+        let Ok(tokens) = category.EnumTokens(PCWSTR(attributes.as_ptr()), PCWSTR::null()) else { return false };
         tokens.Item(0).is_ok()
     }
 }
@@ -253,12 +211,11 @@ unsafe fn audio_input_available() -> bool {
 
 unsafe fn default_token(category_id: PCWSTR) -> windows::core::Result<ISpObjectToken> {
     unsafe {
-        let category: ISpObjectTokenCategory =
-            CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_INPROC_SERVER)?;
+        let category: ISpObjectTokenCategory = CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_INPROC_SERVER)?;
         category.SetId(category_id, false)?;
         let id = ComText(category.GetDefaultTokenId()?);
         let token: ISpObjectToken = CoCreateInstance(&SpObjectToken, None, CLSCTX_INPROC_SERVER)?;
-        token.SetId(PCWSTR::null(), PCWSTR(id.0 .0), false)?;
+        token.SetId(PCWSTR::null(), PCWSTR(id.0.0), false)?;
         Ok(token)
     }
 }
@@ -267,7 +224,7 @@ struct ComText(PWSTR);
 
 impl Drop for ComText {
     fn drop(&mut self) {
-        unsafe { CoTaskMemFree(Some(self.0 .0.cast())) };
+        unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
     }
 }
 
@@ -275,39 +232,19 @@ impl Drop for ComText {
 pub async fn gui_voice_status() -> VoiceStatusDto {
     let capabilities = probe_capabilities();
     let (available, detail) = if !capabilities.recognizers {
-        (
-            false,
-            Some("此 Windows 裝置沒有可用的語音辨識引擎。".to_string()),
-        )
+        (false, Some("此 Windows 裝置沒有可用的語音辨識引擎。".to_string()))
     } else if !capabilities.zh_tw {
-        (
-            false,
-            Some(
-                "尚未安裝繁體中文（zh-TW）Windows 語音辨識語言，請在 Windows 設定安裝。"
-                    .to_string(),
-            ),
-        )
+        (false, Some("尚未安裝繁體中文（zh-TW）Windows 語音辨識語言，請在 Windows 設定安裝。".to_string()))
     } else if !capabilities.audio {
-        (
-            false,
-            Some("找不到可用的麥克風輸入裝置，請檢查 Windows 麥克風設定。".to_string()),
-        )
+        (false, Some("找不到可用的麥克風輸入裝置，請檢查 Windows 麥克風設定。".to_string()))
     } else {
         (true, None)
     };
-    let installed = if capabilities.zh_tw {
-        vec![DEFAULT_LANGUAGE.to_string()]
-    } else {
-        Vec::new()
-    };
+    let installed = if capabilities.zh_tw { vec![DEFAULT_LANGUAGE.to_string()] } else { Vec::new() };
     VoiceStatusDto {
         available,
         sdk_int: None,
-        permission: if capabilities.audio {
-            "granted".into()
-        } else {
-            "denied".into()
-        },
+        permission: if capabilities.audio { "granted".into() } else { "denied".into() },
         supported: installed.clone(),
         installed,
         language_switch_supported: false,
@@ -319,11 +256,7 @@ pub async fn gui_voice_status() -> VoiceStatusDto {
 pub async fn gui_voice_request_permission() -> VoicePermissionDto {
     let capabilities = probe_capabilities();
     VoicePermissionDto {
-        permission: if capabilities.audio {
-            "granted".into()
-        } else {
-            "denied".into()
-        },
+        permission: if capabilities.audio { "granted".into() } else { "denied".into() },
     }
 }
 
@@ -339,11 +272,7 @@ pub async fn gui_voice_start(
     if session_id.is_empty() || session_id.len() > 256 || session_id.chars().any(char::is_control) {
         return Err("UNKNOWN".into());
     }
-    let language = if language.trim().is_empty() {
-        DEFAULT_LANGUAGE.to_string()
-    } else {
-        language.trim().to_string()
-    };
+    let language = if language.trim().is_empty() { DEFAULT_LANGUAGE.to_string() } else { language.trim().to_string() };
     if language.len() > 35 || language.contains('\0') {
         return Err("LANGUAGE_UNAVAILABLE".into());
     }
@@ -368,18 +297,8 @@ pub async fn gui_voice_start(
     let callback_session_id = session_id.clone();
     let callback_session = session.clone();
     let started = NativeSpeechSession::start(
-        NativeSpeechOptions {
-            locale: Some(language),
-            prefer_on_device: true,
-        },
-        move |event| {
-            handle_event(
-                &callback_app,
-                &callback_session_id,
-                &callback_session,
-                event,
-            )
-        },
+        NativeSpeechOptions { locale: Some(language), prefer_on_device: true },
+        move |event| handle_event(&callback_app, &callback_session_id, &callback_session, event),
     );
     match started {
         Ok(native) => {
@@ -394,10 +313,7 @@ pub async fn gui_voice_start(
             } else {
                 state.native = Some(native);
             }
-            Ok(VoiceAckDto {
-                ok: true,
-                mechanism: Some("windows-sapi".into()),
-            })
+            Ok(VoiceAckDto { ok: true, mechanism: Some("windows-sapi".into()) })
         }
         Err(error) => {
             sessions.lock().remove(&session_id);
@@ -414,18 +330,11 @@ pub fn gui_voice_stop(sessions: State<'_, Arc<VoiceSessions>>, session_id: Strin
             native.stop();
         }
     }
-    VoiceAckDto {
-        ok: true,
-        mechanism: None,
-    }
+    VoiceAckDto { ok: true, mechanism: None }
 }
 
 #[tauri::command]
-pub fn gui_voice_cancel(
-    app: AppHandle,
-    sessions: State<'_, Arc<VoiceSessions>>,
-    session_id: String,
-) -> VoiceAckDto {
+pub fn gui_voice_cancel(app: AppHandle, sessions: State<'_, Arc<VoiceSessions>>, session_id: String) -> VoiceAckDto {
     if let Some(session) = sessions.find(&session_id) {
         {
             let mut state = lock_session(&session);
@@ -437,8 +346,5 @@ pub fn gui_voice_cancel(
         sessions.lock().remove(&session_id);
         emit(&app, &session_id, "state", Some("idle"), None, None);
     }
-    VoiceAckDto {
-        ok: true,
-        mechanism: None,
-    }
+    VoiceAckDto { ok: true, mechanism: None }
 }

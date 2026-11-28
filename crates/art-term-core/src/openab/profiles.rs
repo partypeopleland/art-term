@@ -179,8 +179,10 @@ fn validate_records(records: &[Record]) -> Result<(), ApiError> {
     let mut origins = std::collections::HashSet::new();
     for r in records {
         validate_profile_name(&r.profile.name).map_err(|_| ApiError::Protocol)?;
-        if let Some(mut m) = r.profile.metadata.clone() {
-            m.normalize_and_validate().map_err(|_| ApiError::Protocol)?;
+        // Load path validates the retained raw value — normalization is
+        // a write-path concern only.
+        if let Some(m) = &r.profile.metadata {
+            m.validate().map_err(|_| ApiError::Protocol)?;
         }
         let id = &r.profile.id;
         if (!is_legacy_slug(id) && !is_canonical_uuid(id))

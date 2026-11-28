@@ -26,9 +26,7 @@ pub fn gui_voice_status() -> VoiceStatusDto {
 
 #[tauri::command]
 pub fn gui_voice_request_permission() -> VoicePermissionDto {
-    VoicePermissionDto {
-        permission: "denied".into(),
-    }
+    VoicePermissionDto { permission: "denied".into() }
 }
 
 #[tauri::command]
@@ -42,23 +40,12 @@ pub fn gui_voice_start(
 }
 
 #[tauri::command]
-pub fn gui_voice_stop(
-    _sessions: State<'_, Arc<VoiceSessions>>,
-    _session_id: String,
-) -> VoiceAckDto {
-    VoiceAckDto {
-        ok: true,
-        mechanism: None,
-    }
+pub fn gui_voice_stop(_sessions: State<'_, Arc<VoiceSessions>>, _session_id: String) -> VoiceAckDto {
+    VoiceAckDto { ok: true, mechanism: None }
 }
 
 #[tauri::command]
-pub fn gui_voice_cancel(
-    _sessions: State<'_, Arc<VoiceSessions>>,
-    _session_id: String,
-) -> VoiceAckDto {
-    VoiceAckDto {
-        ok: true,
-        mechanism: None,
-    }
+pub fn gui_voice_cancel(_sessions: State<'_, Arc<VoiceSessions>>, _session_id: String) -> VoiceAckDto {
+    VoiceAckDto { ok: true, mechanism: None }
 }
+

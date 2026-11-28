@@ -1713,6 +1713,51 @@ fn connection_display_name_accepts_chinese_and_bounds_characters() {
 }
 
 #[test]
+fn persisted_padded_display_name_is_rejected_on_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    // 1 visible char + 20 trailing spaces = 21 raw chars. Normalization
+    // is a write-path concern; the retained on-disk value must still
+    // satisfy the 20-char bound when the store loads it.
+    let padded = format!("x{}", " ".repeat(20));
+    std::fs::write(
+        &path,
+        format!(
+            "schema_version = 5\n[[connections]]\nid = \"3f6b1c2e-8a4d-4e5f-9b7c-0d1e2f3a4b5c\"\nrevision = 1\nname = \"Host\"\nopenab_pty_url = \"https://host.example/\"\ncategory = \"host\"\ndisplay_name = \"{padded}\"\n"
+        ),
+    )
+    .unwrap();
+    assert!(HostStore::load(path.clone(), Arc::new(FixtureCipher)).is_err());
+    // The same value trimmed to the bound loads normally.
+    std::fs::write(
+        &path,
+        "schema_version = 5\n[[connections]]\nid = \"3f6b1c2e-8a4d-4e5f-9b7c-0d1e2f3a4b5c\"\nrevision = 1\nname = \"Host\"\nopenab_pty_url = \"https://host.example/\"\ncategory = \"host\"\ndisplay_name = \"x\"\n",
+    )
+    .unwrap();
+    let store = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn legacy_desktop_noncanonical_uuid_spelling_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    // Schema-6 desktop written before strict UUID enforcement: the
+    // uppercase spelling is part of the credential AAD and must stay
+    // readable verbatim.
+    std::fs::write(
+        &path,
+        "schema_version = 6\nconnections = []\n[[desktops]]\nid = \"3F6B1C2E-8A4D-4E5F-9B7C-0D1E2F3A4B5C\"\nrevision = 1\nname = \"Desk\"\nmcpUrl = \"https://desk.example/mcp\"\ntokenPresent = true\ntoken_ciphertext = [1, 2, 3]\n",
+    )
+    .unwrap();
+    let store = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
+    let desktops = store.desktops().unwrap();
+    assert_eq!(desktops.len(), 1);
+    assert_eq!(desktops[0].id, "3F6B1C2E-8A4D-4E5F-9B7C-0D1E2F3A4B5C");
+    assert!(desktops[0].token_present);
+}
+
+#[test]
 fn connection_order_is_persistent_bounded_and_keeps_credentials() {
     use crate::model::{Category, ConnectionKind, ConnectionMetadata};
     let dir = tempfile::tempdir().unwrap();

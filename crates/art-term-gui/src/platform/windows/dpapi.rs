@@ -1,10 +1,7 @@
 //! Current-user Windows protection for operator credentials.
 //! The app exposes no decrypt/readback command to its WebView.
 
-use art_term_core::{
-    model::{Category, CodingCli, ConnectionMetadata, DesktopTransport},
-    secret::{CredentialCipher, CredentialContext, Secret, SecretError},
-};
+use art_term_core::secret::{CredentialCipher, CredentialContext, Secret, SecretError};
 use std::{
     ffi::c_void,
     ptr,
@@ -142,6 +139,7 @@ impl CredentialCipher for WindowsCredentialCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use art_term_core::model::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
 
     fn context() -> CredentialContext {
         CredentialContext {

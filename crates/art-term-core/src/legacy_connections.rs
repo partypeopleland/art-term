@@ -1,7 +1,7 @@
 //! Bounded legacy catalog parser — schema v2/v3/v4 migration input only.
 //! Shared domain types live in `crate::model`; this module is `pub(crate)`
 //! and exists solely so `HostStore` can migrate old connection files.
-use crate::model::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
+use crate::model::{is_legacy_slug, Category, CodingCli, ConnectionMetadata, DesktopTransport};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -11,17 +11,6 @@ const SOURCE_MAX_BYTES: usize = 1024 * 1024;
 const ENDPOINTS_MAX: usize = 32;
 const RUNTIME_AGENTS_MAX: usize = 64;
 const HOST_KEY_LINE_MAX: usize = 1024;
-/// Target id charset/length — same rule the retired catalog enforced.
-const ID_MAX: usize = 32;
-
-fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= ID_MAX
-        && id
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b == b'-'))
-}
 
 fn valid_display(s: &str, max: usize) -> bool {
     let t = s.trim();
@@ -44,14 +33,16 @@ pub(crate) struct Connection {
     pub(crate) metadata: ConnectionMetadata,
 }
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // generation/migration_warnings serve the migration tests only.
 pub(crate) struct Connections {
-    pub(crate) generation: String,
     pub(crate) connections: Vec<Connection>,
+    /// Migration-contract metadata — compiled only for the in-file tests.
+    #[cfg(test)]
+    pub(crate) generation: String,
+    #[cfg(test)]
     pub(crate) migration_warnings: Vec<String>,
 }
+#[cfg(test)]
 impl Connections {
-    #[allow(dead_code)] // exercised by the migration contract tests only.
     pub(crate) fn connection(&self, openab_pty_url: &str) -> Option<&Connection> {
         self.connections
             .iter()
@@ -175,14 +166,22 @@ pub(crate) fn parse(source: &str) -> Result<Connections> {
             .unwrap_or((0, 0));
         anyhow::anyhow!("invalid TOML or configuration fields at line {line}, column {col}")
     })?;
-    match raw.schema_version {
-        4 => parse_v4(raw, source),
-        3 => parse_v3(raw, source),
-        2 => parse_v2(raw, source),
+    let parsed = match raw.schema_version {
+        4 => parse_v4(raw)?,
+        3 => parse_v3(raw)?,
+        2 => parse_v2(raw)?,
         _ => bail!("unsupported schema_version; expected 2, 3 or 4"),
-    }
+    };
+    #[cfg(test)]
+    let parsed = {
+        let mut parsed = parsed;
+        parsed.generation = generation(source);
+        parsed
+    };
+    Ok(parsed)
 }
 
+#[cfg(test)]
 fn generation(source: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(source.as_bytes())[..8]
@@ -190,7 +189,7 @@ fn generation(source: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn parse_v4(raw: RawFile, source: &str) -> Result<Connections> {
+fn parse_v4(raw: RawFile) -> Result<Connections> {
     ensure!(
         raw.auto_discover.is_none()
             && raw.endpoints.is_none()
@@ -208,7 +207,7 @@ fn parse_v4(raw: RawFile, source: &str) -> Result<Connections> {
     let mut connections = Vec::new();
     for c in items {
         ensure!(
-            valid_id(&c.id) && ids.insert(c.id.clone()),
+            is_legacy_slug(&c.id) && ids.insert(c.id.clone()),
             "invalid or duplicate connection id"
         );
         ensure!(valid_display(&c.name, 80), "invalid connection name");
@@ -218,13 +217,13 @@ fn parse_v4(raw: RawFile, source: &str) -> Result<Connections> {
             origins.insert(origin.clone()),
             "duplicate connection origin"
         );
-        let mut metadata = ConnectionMetadata {
+        let metadata = ConnectionMetadata {
             display_name: c.display_name,
             category: c.category,
             desktop_transport: c.desktop_transport,
             coding_cli: c.coding_cli,
         };
-        metadata.normalize_and_validate()?;
+        metadata.validate()?;
         connections.push(Connection {
             id: c.id,
             name: c.name.trim().into(),
@@ -233,8 +232,10 @@ fn parse_v4(raw: RawFile, source: &str) -> Result<Connections> {
         });
     }
     Ok(Connections {
-        generation: generation(source),
         connections,
+        #[cfg(test)]
+        generation: String::new(),
+        #[cfg(test)]
         migration_warnings: Vec::new(),
     })
 }
@@ -242,7 +243,7 @@ fn parse_v4(raw: RawFile, source: &str) -> Result<Connections> {
 /// Schema v3: `schema_version` + `runtime_agents`, with `endpoints`
 /// allowed as the desktop-provider catalog. Any other retired field —
 /// even empty — is a clear error, never silently ignored.
-fn parse_v3(raw: RawFile, source: &str) -> Result<Connections> {
+fn parse_v3(raw: RawFile) -> Result<Connections> {
     ensure!(
         raw.connections.is_none() && raw.auto_discover.is_none() && raw.computers.is_none() && raw.agents.is_none(),
         "retired fields are not part of schema_version 3; keep only schema_version, runtime_agents and optional endpoints"
@@ -250,7 +251,7 @@ fn parse_v3(raw: RawFile, source: &str) -> Result<Connections> {
     let agents = raw
         .runtime_agents
         .context("runtime_agents is required for schema_version 3")?;
-    finish(raw.endpoints.unwrap_or_default(), agents, source)
+    finish(raw.endpoints.unwrap_or_default(), agents)
 }
 
 /// Schema v2: accepted when `auto_discover = false`, the retired
@@ -258,7 +259,7 @@ fn parse_v3(raw: RawFile, source: &str) -> Result<Connections> {
 /// is present — the desktop-provider catalog is parsed and validated.
 /// Any non-empty retired array is a real binding this build cannot
 /// honor — reject it explicitly instead of discarding it silently.
-fn parse_v2(raw: RawFile, source: &str) -> Result<Connections> {
+fn parse_v2(raw: RawFile) -> Result<Connections> {
     ensure!(
         raw.connections.is_none() && raw.auto_discover == Some(false),
         "unsupported schema_version 2 file; auto_discover must be false"
@@ -272,14 +273,12 @@ fn parse_v2(raw: RawFile, source: &str) -> Result<Connections> {
     finish(
         raw.endpoints.unwrap_or_default(),
         raw.runtime_agents.unwrap_or_default(),
-        source,
     )
 }
 
 fn finish(
     raw_endpoints: Vec<RawEndpoint>,
     raw_agents: Vec<RawRuntimeAgent>,
-    source: &str,
 ) -> Result<Connections> {
     ensure!(
         raw_endpoints.len() <= ENDPOINTS_MAX,
@@ -295,7 +294,7 @@ fn finish(
     let mut endpoints = Vec::with_capacity(raw_endpoints.len());
     for ep in raw_endpoints {
         ensure!(
-            valid_id(&ep.id) && endpoint_ids.insert(ep.id.clone()),
+            is_legacy_slug(&ep.id) && endpoint_ids.insert(ep.id.clone()),
             "invalid or duplicate endpoint id"
         );
         // Legacy SSH fields are bounded migration inputs only. Do not decode keys,
@@ -351,6 +350,7 @@ fn finish(
     // existing legacy endpoint without a conflicting origin and
     // is mutually exclusive with `desktop_transport` (one origin, one
     // frozen route).
+    #[cfg(test)]
     let raw_endpoint_links: HashSet<String> = raw_agents
         .iter()
         .filter_map(|a| a.desktop_endpoint.clone())
@@ -359,7 +359,7 @@ fn finish(
     let mut runtime_agents = Vec::with_capacity(raw_agents.len());
     for a in raw_agents {
         ensure!(
-            valid_id(&a.id),
+            is_legacy_slug(&a.id),
             "invalid runtime agent id (1-32 lowercase ascii/digit/hyphen)"
         );
         ensure!(
@@ -425,8 +425,14 @@ fn finish(
         });
     }
 
-    let migration_warnings = endpoints.iter().filter(|ep| ep.runtime_origin.is_none() && !raw_endpoint_links.contains(&ep.id))
-        .map(|ep| format!("舊 SSH endpoint {} 未宣告 Runtime origin；桌面不可用，請設定 Runtime HTTPS origin。", ep.id)).collect();
+    #[cfg(test)]
+    let migration_warnings: Vec<String> = endpoints
+        .iter()
+        .filter(|ep| ep.runtime_origin.is_none() && !raw_endpoint_links.contains(&ep.id))
+        .map(|ep| {
+            format!("舊 SSH endpoint {} 未宣告 Runtime origin；桌面不可用，請設定 Runtime HTTPS origin。", ep.id)
+        })
+        .collect();
     let mut connections: Vec<Connection> = endpoints
         .into_iter()
         .filter_map(|ep| {
@@ -445,8 +451,10 @@ fn finish(
         .collect();
     connections.extend(runtime_agents);
     Ok(Connections {
-        generation: generation(source),
         connections,
+        #[cfg(test)]
+        generation: String::new(),
+        #[cfg(test)]
         migration_warnings,
     })
 }

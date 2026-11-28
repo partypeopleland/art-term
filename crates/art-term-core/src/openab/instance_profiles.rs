@@ -6,7 +6,7 @@ use super::{
 };
 use crate::openab::api::ApiError;
 use crate::{
-    model::{is_canonical_uuid, validate_profile_name, DesktopProfile, DesktopSnapshot},
+    model::{validate_profile_name, DesktopProfile, DesktopSnapshot},
     secret::{CredentialContext, Secret},
 };
 use serde::{Deserialize, Serialize};
@@ -24,19 +24,17 @@ pub(super) struct DiskDesktop {
     pub name: String,
     #[serde(rename = "mcp_url", alias = "mcpUrl")]
     pub mcp_url: String,
-    /// Canonical `token_present` is never written (a stored desktop
-    /// always has a sealed token); kept only so a hand-edited
-    /// `token_present = false` is still rejected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_present: Option<bool>,
-    /// Read-only carrier for the schema-6 camelCase `tokenPresent`.
+    /// Read-only carrier for the schema-6 camelCase `tokenPresent`;
+    /// a stored desktop always has a sealed token, so `false` is
+    /// rejected. The snake_case `token_present` key is not part of the
+    /// disk contract and fails `deny_unknown_fields`.
     #[serde(rename = "tokenPresent", default, skip_serializing)]
     pub legacy_token_present: Option<bool>,
     pub token_ciphertext: Vec<u8>,
 }
 impl DiskDesktop {
     fn into_record(self) -> Result<DesktopRecord, ApiError> {
-        if self.token_present == Some(false) || self.legacy_token_present == Some(false) {
+        if self.legacy_token_present == Some(false) {
             return Err(ApiError::Protocol);
         }
         Ok(DesktopRecord {
@@ -45,10 +43,7 @@ impl DiskDesktop {
                 revision: self.revision,
                 name: self.name,
                 mcp_url: self.mcp_url,
-                token_present: self
-                    .token_present
-                    .or(self.legacy_token_present)
-                    .unwrap_or(true),
+                token_present: self.legacy_token_present.unwrap_or(true),
             },
             token_ciphertext: self.token_ciphertext,
         })
@@ -59,7 +54,6 @@ impl DiskDesktop {
             revision: record.profile.revision,
             name: record.profile.name.clone(),
             mcp_url: record.profile.mcp_url.clone(),
-            token_present: None,
             legacy_token_present: None,
             token_ciphertext: record.token_ciphertext.clone(),
         }
@@ -86,7 +80,10 @@ fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     for item in items {
         let p = &item.profile;
         validate_profile_name(&p.name).map_err(|_| ApiError::Protocol)?;
-        if !is_canonical_uuid(&p.id)
+        // Parse-only UUID check — non-canonical spellings (e.g. uppercase)
+        // are part of the credential AAD and stay readable; strict
+        // canonical enforcement is scheduled for a later phase.
+        if uuid::Uuid::parse_str(&p.id).is_err()
             || !ids.insert(&p.id)
             || p.revision == 0
             || !p.token_present
@@ -331,12 +328,20 @@ mod tests {
         assert_eq!(record.profile.mcp_url, "https://desk.example/mcp");
         assert!(record.profile.token_present);
 
-        for source in [
-            format!("id = \"{ID}\"\nrevision = 1\nname = \"D\"\nmcp_url = \"https://d.example/mcp\"\ntoken_present = false\ntoken_ciphertext = [1]"),
-            format!("id = \"{ID}\"\nrevision = 1\nname = \"D\"\nmcpUrl = \"https://d.example/mcp\"\ntokenPresent = false\ntoken_ciphertext = [1]"),
-        ] {
-            let disk: DiskDesktop = toml::from_str(&source).unwrap();
-            assert!(disk.into_record().is_err());
+        // Legacy camelCase `tokenPresent = false` stays rejected.
+        let disk: DiskDesktop = toml::from_str(&format!(
+            "id = \"{ID}\"\nrevision = 1\nname = \"D\"\nmcpUrl = \"https://d.example/mcp\"\ntokenPresent = false\ntoken_ciphertext = [1]"
+        ))
+        .unwrap();
+        assert!(disk.into_record().is_err());
+
+        // snake_case `token_present` was never a disk field — the strict
+        // DTO rejects it whether true or false.
+        for value in ["true", "false"] {
+            let source = format!(
+                "id = \"{ID}\"\nrevision = 1\nname = \"D\"\nmcp_url = \"https://d.example/mcp\"\ntoken_present = {value}\ntoken_ciphertext = [1]"
+            );
+            assert!(toml::from_str::<DiskDesktop>(&source).is_err());
         }
     }
 

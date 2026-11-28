@@ -216,33 +216,33 @@ impl ConnectionMetadata {
     pub fn has_runtime_mcp(&self) -> bool {
         matches!(self.desktop_transport, Some(DesktopTransport::RuntimeMcp))
     }
-    /// Single normalization+validation entry for every write path:
-    /// reject control characters, trim, blank becomes `None`, then bound
-    /// the Unicode length and validate the coding CLI.
-    pub fn normalize_and_validate(&mut self) -> Result<(), ValidationError> {
-        if self
-            .display_name
-            .as_ref()
-            .is_some_and(|v| v.chars().any(char::is_control))
-        {
-            return Err(ValidationError::InvalidProfileName);
-        }
-        self.display_name = self
-            .display_name
-            .take()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
-        if self
-            .display_name
-            .as_ref()
-            .is_some_and(|v| v.chars().count() > 20)
-        {
-            return Err(ValidationError::InvalidProfileName);
+    /// Raw stored-value validation — no normalization. The load path
+    /// applies this to persisted metadata so the 20-char display-name
+    /// bound covers the retained on-disk value.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(name) = &self.display_name {
+            if name.chars().count() > 20 || name.chars().any(char::is_control) {
+                return Err(ValidationError::InvalidProfileName);
+            }
         }
         if let Some(cli) = &self.coding_cli {
             cli.validate()?;
         }
         Ok(())
+    }
+    /// Trim `display_name`; a blank result becomes `None`.
+    pub fn normalize_display_name(&mut self) {
+        self.display_name = self
+            .display_name
+            .take()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+    }
+    /// Write-path entry: normalize user input first, then validate —
+    /// matching the historical add/update order.
+    pub fn normalize_and_validate(&mut self) -> Result<(), ValidationError> {
+        self.normalize_display_name();
+        self.validate()
     }
 }
 

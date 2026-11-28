@@ -346,8 +346,8 @@ impl App {
     }
     pub(super) fn modal_key(&mut self, mut key: KeyEvent) {
         if let Some(Modal::Update(update)) = &self.modal {
-            let dismiss =
-                key.code == KeyCode::Esc || (key.code == KeyCode::Enter && update.row >= 2);
+            let dismiss = key.code == KeyCode::Esc
+                || (key.code == KeyCode::Enter && update.row >= 2);
             if dismiss
                 && matches!(
                     update.phase,

@@ -1,5 +1,7 @@
-use super::profiles::HostSnapshot;
-use crate::{model::ValidationError, secret::Secret};
+use crate::{
+    model::{HostSnapshot, ValidationError},
+    secret::Secret,
+};
 use reqwest::{
     header::{HeaderValue, AUTHORIZATION},
     Method, StatusCode,
