@@ -336,8 +336,10 @@ fn lock_dir_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
     }
     std::ffi::OsString::from(format!("{}-{hash}{SUFFIX}", &lossy[..end]))
 }
-/// `<canonical-parent>/<file-name>.art-term-lock` — every sidecar for
-/// a catalog lives inside this one reserved directory.
+/// `<canonical-parent>/<file-name>.art-term-lock` — the per-catalog
+/// writer-lock directory. The pre-desktops backup is NOT inside it:
+/// it stays a flat `<stem>.pre-desktops<.ext>` sibling (see
+/// `backup_path`) to preserve the released restore contract.
 fn lock_dir_path(path: &Path) -> PathBuf {
     let identity = catalog_identity(path);
     let name = lock_dir_name(identity.file_name().unwrap_or_default());
@@ -385,15 +387,14 @@ fn derived_name(path: &Path, marker: &str) -> PathBuf {
 /// extension keeps its separator so the two never collide).
 ///
 /// Accepted residual (released behavior, documented in
-/// docs/refarch/connections.md): the flat name can collide with a
-/// lock DIRECTORY path only for adversarial catalog names — e.g.
-/// catalog `a.art-term-lock` derives backup `a.pre-desktops.art-term-lock`,
-/// which is also the lock dir of catalog `a.pre-desktops`. Both sides
-/// then fail loudly with `Storage` (a directory fails
-/// `validate_backup_file`; a file squatting on the lock dir fails
-/// `ensure_lock_dir`) — no corruption. A user catalog literally at a
-/// `*.pre-desktops.*` path is likewise treated as an existing backup
-/// by first-writer-wins.
+/// docs/refarch/connections.md): a flat backup name can only end in
+/// `.art-term-lock` when the catalog's own file name does — which
+/// `check_path` rejects — so a legal catalog's backup can never collide
+/// with a lock DIRECTORY path. The real residual is a user catalog
+/// literally AT a `*.pre-desktops.*` path (e.g. `x.pre-desktops.toml`
+/// alongside catalog `x.toml`): first-writer-wins treats that file as
+/// the existing backup and never overwrites it, exactly as released
+/// versions did for `connections.pre-desktops.toml`.
 pub(super) fn backup_path(path: &Path) -> PathBuf {
     derived_name(&catalog_identity(path), "pre-desktops")
 }
@@ -517,18 +518,43 @@ fn context(profile: &HostProfile) -> CredentialContext {
         revision: profile.revision,
     }
 }
+/// `.art-term-lock` suffix test on one path component. Unix keeps an
+/// exact byte match — an uppercase `X.ART-TERM-LOCK` is a genuinely
+/// different name there. Windows and macOS filesystems are
+/// case-insensitive, so `X.ART-TERM-LOCK/lock` resolves INTO our lock
+/// directory; the suffix check must therefore be ASCII
+/// case-insensitive on those targets or a case-aliased catalog path
+/// would slip past `check_path` and its save could atomically replace
+/// the lock inode. The suffix is pure ASCII, so comparing the raw
+/// `OsStr` bytes is sufficient even for non-UTF-8 names.
+fn is_lock_component(name: &std::ffi::OsStr) -> bool {
+    const SUFFIX: &[u8] = b".art-term-lock";
+    let bytes = name.as_encoded_bytes();
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        bytes.len() >= SUFFIX.len()
+            && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        bytes.ends_with(SUFFIX)
+    }
+}
+fn has_lock_component(path: &Path) -> bool {
+    path.components().any(|c| is_lock_component(c.as_os_str()))
+}
 fn check_path(path: &Path) -> Result<(), ApiError> {
     // Catalog paths may not live inside the reserved per-catalog
     // sidecar namespace: any component ending `.art-term-lock` is our
     // lock directory, and files beneath it (including one literally
     // named `lock`) are sidecars, never catalogs. The suffix is also
     // reserved for catalog file names themselves so a catalog can
-    // never squat on another catalog's lock directory name.
-    if path.components().any(|c| {
-        c.as_os_str()
-            .as_encoded_bytes()
-            .ends_with(b".art-term-lock")
-    }) {
+    // never squat on another catalog's lock directory name. Both the
+    // literal spelling AND the canonicalized identity are checked —
+    // on case-insensitive volumes an alias like `X.ART-TERM-LOCK`
+    // resolves into the real lock dir even when the literal component
+    // bytes differ.
+    if has_lock_component(path) || has_lock_component(&catalog_identity(path)) {
         return Err(ApiError::Protocol);
     }
     // Reject symlinks at every existing ancestor and final component.
@@ -909,7 +935,30 @@ impl HostStore {
         check_path(&self.path)?;
         self.ensure_source(state)?;
         // tempfile persist uses atomic replace (MoveFileExW on Windows), never remove-first.
-        temp.persist(&self.path).map_err(|_| ApiError::Storage)?;
-        Ok(())
+        //
+        // When the catalog did NOT exist at fingerprint-check time
+        // (`state.fingerprint` is `None`), publish with no-clobber
+        // instead: two stores racing to create the same absent catalog
+        // under case-aliased spellings (which derive different lock
+        // dirs on case-insensitive volumes for >255-byte names) would
+        // otherwise both pass `ensure_source` and the later save would
+        // silently overwrite the earlier one. `AlreadyExists` means a
+        // competing creator won — our snapshot is stale, so this is a
+        // `StateChanged`, not a storage failure. `tempfile`'s
+        // `persist_noclobber` uses the same atomic primitive on every
+        // platform (no remove-first on Windows either).
+        if state.fingerprint.is_none() {
+            match temp.persist_noclobber(&self.path) {
+                Ok(_) => Ok(()),
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(ApiError::StateChanged)
+                }
+                Err(_) => Err(ApiError::Storage),
+            }
+        } else {
+            temp.persist(&self.path)
+                .map(|_| ())
+                .map_err(|_| ApiError::Storage)
+        }
     }
 }

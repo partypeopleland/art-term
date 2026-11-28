@@ -61,7 +61,7 @@ TUI 不要求啟動或解鎖密碼，也不依賴桌面 keyring 或 D-Bus。首�
 
 ## Screen token 的保存與傳送
 
-獨立 Screen 的 `token_ciphertext` 和 Host 存在同一 TOML，使用相同平台 CredentialCipher、獨立 domain／id／MCP URL／revision 驗證 context。修改同 URL 可保留 token，改 URL 必須重填。新增第一筆 Screen 前，若原檔存在，同目錄的私有平面備份 `connections.pre-desktops.toml`（自訂檔名為 `<主檔名>.pre-desktops<副檔名>`）也包含密文，不是跨裝置可解密的搬移檔；詳見[設定遷移](connections.md#舊設定與版本升級)。
+獨立 Screen 的 `token_ciphertext` 和 Host 存在同一 TOML，使用相同平台 CredentialCipher、獨立 domain／id／MCP URL／revision 驗證 context。修改同 URL 可保留 token，改 URL 必須重填。新增第一筆 Screen 前，若原檔存在，同目錄的私有平面備份 `connections.pre-desktops.toml`（自訂檔名為 `<主檔名>.pre-desktops<副檔名>`，超長時為 `pre-desktops-<雜湊>.toml`）也包含密文，不是跨裝置可解密的搬移檔；詳見[設定遷移](connections.md#舊設定與版本升級)。
 
 App 原生層解密 token 後直接呼叫 MCP，不經 WebView 讀回。使用者明確接入工具時，透過關 echo 的短命 configure Shell 傳給受控端 adapter，只有行程記憶體保存本次 URL／token，不放 command line、環境變數、PTY 回顯或 log。adapter 的 owner-only socket 防其他帳號存取，同 UID 程序仍是信任邊界。
 
