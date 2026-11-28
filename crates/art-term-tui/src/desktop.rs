@@ -495,6 +495,7 @@ mod tests {
                 "Fixture".into(),
                 "https://fixture.example".into(),
                 Secret::new("fixture-only-token".into()).unwrap(),
+                None,
             )
             .unwrap();
         let (requests, mut receiver) = mpsc::channel(1);

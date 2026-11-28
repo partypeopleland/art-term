@@ -23,12 +23,30 @@ pub enum TransferKind {
     Host,
     Screen,
 }
+/// How an imported entry matches the local store; serializes as the
+/// same lowercase wire strings the Vue preview already consumes.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchStatus {
+    New,
+    Duplicate,
+    Ambiguous,
+}
+impl MatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Duplicate => "duplicate",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportEntry {
     pub key: String,
     pub name: String,
-    pub match_status: &'static str,
+    pub match_status: MatchStatus,
     #[serde(flatten)]
     pub details: ImportDetails,
 }
@@ -172,9 +190,9 @@ impl HostStore {
                     name: e.name.clone(),
 
                     match_status: match matches.len() {
-                        0 => "new",
-                        1 => "duplicate",
-                        _ => "ambiguous",
+                        0 => MatchStatus::New,
+                        1 => MatchStatus::Duplicate,
+                        _ => MatchStatus::Ambiguous,
                     },
                     details: ImportDetails::Host {
                         origin: e.origin.clone(),
@@ -200,9 +218,9 @@ impl HostStore {
                     key: uuid::Uuid::new_v4().to_string(),
                     name: e.name.clone(),
                     match_status: match matches.len() {
-                        0 => "new",
-                        1 => "duplicate",
-                        _ => "ambiguous",
+                        0 => MatchStatus::New,
+                        1 => MatchStatus::Duplicate,
+                        _ => MatchStatus::Ambiguous,
                     },
                     details: ImportDetails::Screen {
                         mcp_url: e.mcp_url.clone(),
@@ -262,14 +280,14 @@ impl HostStore {
                 result.skipped += 1;
                 continue;
             }
-            if info.match_status == "ambiguous" {
+            if info.match_status == MatchStatus::Ambiguous {
                 return Err(ApiError::Protocol);
             }
             let ImportDetails::Host { target, .. } = &info.details else {
                 return Err(ApiError::Protocol);
             };
             let (mut profile, index, old_secret) = match (choice.action, target.clone()) {
-                (ImportAction::Add, None) if info.match_status == "new" => (
+                (ImportAction::Add, None) if info.match_status == MatchStatus::New => (
                     HostProfile {
                         id: uuid::Uuid::new_v4().to_string(),
                         revision: 1,
@@ -281,7 +299,9 @@ impl HostStore {
                     None,
                     None,
                 ),
-                (ImportAction::Update, Some(old)) if info.match_status == "duplicate" => {
+                (ImportAction::Update, Some(old))
+                    if info.match_status == MatchStatus::Duplicate =>
+                {
                     let index = candidate
                         .hosts
                         .iter()
@@ -362,7 +382,7 @@ impl HostStore {
                     return Err(ApiError::Protocol);
                 };
                 let (profile, index) = match (choice.action, target) {
-                    (ImportAction::Add, None) if info.match_status == "new" => (
+                    (ImportAction::Add, None) if info.match_status == MatchStatus::New => (
                         DesktopProfile {
                             id: uuid::Uuid::new_v4().to_string(),
                             revision: 1,
@@ -372,7 +392,9 @@ impl HostStore {
                         },
                         None,
                     ),
-                    (ImportAction::Update, Some(old)) if info.match_status == "duplicate" => {
+                    (ImportAction::Update, Some(old))
+                        if info.match_status == MatchStatus::Duplicate =>
+                    {
                         let i = desktops
                             .iter()
                             .position(|r| r.profile == *old)

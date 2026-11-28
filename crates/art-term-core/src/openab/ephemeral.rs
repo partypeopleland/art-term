@@ -127,7 +127,6 @@ impl EphemeralShell {
         }
         let binding = SessionBinding::from_grant(host.profile.clone(), &grant)?;
         let handle = attach(binding, grant.token, 0, 1).await?;
-        handle.preview_flow();
         self.handle = Some(handle);
         Ok(())
     }

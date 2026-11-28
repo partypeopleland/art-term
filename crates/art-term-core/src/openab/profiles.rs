@@ -15,7 +15,7 @@ use crate::{
 };
 pub use import::{
     ExportSelection, ImportAction, ImportDetails, ImportEntry, ImportPreview, ImportResult,
-    ImportSelection, TransferKind,
+    ImportSelection, MatchStatus, TransferKind,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -438,8 +438,7 @@ pub(super) fn backup_path(path: &Path) -> PathBuf {
 }
 /// Create (or validate) the shared per-directory lock directory: it
 /// must be a real directory — creation refuses to touch anything else,
-/// and a
-/// regular file squatting on the reserved name is a loud `Storage`
+/// and a regular file squatting on the reserved name is a loud `Storage`
 /// error rather than silent replacement. The parent already exists
 /// (the catalog lives beside it), so no intermediates are created.
 /// On unix the directory is created with mode 0700 up front so it is
@@ -750,14 +749,6 @@ impl HostStore {
         name: String,
         base_url: String,
         credential: Secret,
-    ) -> Result<HostProfile, ApiError> {
-        self.add_with_metadata(name, base_url, credential, None)
-    }
-    pub fn add_with_metadata(
-        &self,
-        name: String,
-        base_url: String,
-        credential: Secret,
         mut metadata: Option<ConnectionMetadata>,
     ) -> Result<HostProfile, ApiError> {
         if let Some(m) = &mut metadata {
@@ -786,18 +777,8 @@ impl HostStore {
         Ok(profile)
     }
     /// Missing credential retains the old secret only at the same canonical origin.
-    pub fn update(
-        &self,
-        id: &str,
-        revision: u64,
-        name: String,
-        base_url: String,
-        credential: Option<Secret>,
-    ) -> Result<HostProfile, ApiError> {
-        self.update_with_metadata(id, revision, name, base_url, credential, None)
-    }
     /// Omitted metadata preserves the prior value; explicit metadata can disable capabilities.
-    pub fn update_with_metadata(
+    pub fn update(
         &self,
         id: &str,
         revision: u64,
@@ -873,7 +854,6 @@ impl HostStore {
     /// this process or any other — cannot interleave a commit between
     /// our backup snapshot and our rollback decision.
     fn save(&self, guard: &mut StoreState, candidate: StoreState) -> Result<(), ApiError> {
-        check_path(&self.path)?;
         self.ensure_source(guard)?;
         validate_records(&candidate.hosts)?;
         instance_profiles::validate(&candidate.desktops)?;
@@ -987,7 +967,6 @@ impl HostStore {
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
         temp.write_all(bytes).map_err(|_| ApiError::Storage)?;
         temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
-        check_path(&self.path)?;
         self.ensure_source(state)?;
         // tempfile persist uses atomic replace (MoveFileExW on Windows), never remove-first.
         //
@@ -999,8 +978,7 @@ impl HostStore {
         // `ensure_source` and this publish, and a plain `persist`
         // would silently overwrite it. `AlreadyExists` means someone
         // else created the catalog first — our snapshot is stale, so
-        // this is a
-        // `StateChanged`, not a storage failure. `tempfile`'s
+        // this is a `StateChanged`, not a storage failure. `tempfile`'s
         // `persist_noclobber` atomically publishes the destination
         // without overwriting an existing file, per-platform (MoveFileEx
         // semantics on Windows; rename/hardlink primitives on unix —

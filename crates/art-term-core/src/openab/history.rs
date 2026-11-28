@@ -105,7 +105,7 @@ impl HistoryVersion {
             Self::Legacy
         })
     }
-    pub fn wrapper_script(self) -> &'static str {
+    fn wrapper_script(self) -> &'static str {
         match self {
             Self::Legacy => "tmux-shell.py",
             Self::Paged => "tmux-v2/tmux-shell.py",
@@ -162,19 +162,19 @@ impl HistoryChannel {
     pub fn helper_name(&self) -> &str {
         self.shell.name()
     }
-    pub fn native_held(&self) -> bool {
+    #[cfg(test)]
+    fn native_held(&self) -> bool {
         self.native_held
     }
-    pub fn native_uncertain(&self) -> bool {
+    #[cfg(test)]
+    fn native_uncertain(&self) -> bool {
         !self.native_known
     }
     pub fn native_supported(&self) -> bool {
         self.native_viewport
     }
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-    pub fn instance(&self) -> &str {
+    #[cfg(test)]
+    fn instance(&self) -> &str {
         &self.instance
     }
     pub async fn open<F, Fut>(

@@ -82,7 +82,12 @@ fn crud_reload_origin_and_revision_binding() {
     let path = dir.path().join("hosts.json");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let p = store
-        .add("Fixture".into(), "https://example.test".into(), secret())
+        .add(
+            "Fixture".into(),
+            "https://example.test".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(!raw.contains(secret().expose()));
@@ -97,7 +102,8 @@ fn crud_reload_origin_and_revision_binding() {
             p.revision,
             "Fixture".into(),
             "https://elsewhere.test".into(),
-            None
+            None,
+            None,
         )
         .is_err());
     let next = store
@@ -107,13 +113,21 @@ fn crud_reload_origin_and_revision_binding() {
             "Renamed".into(),
             "https://EXAMPLE.test:443/".into(),
             None,
+            None,
         )
         .unwrap();
     assert_eq!(next.revision, 2);
     assert!(!store.is_current(&p).unwrap());
     assert!(store.delete(&p.id, 1).is_err());
     assert!(store
-        .update(&p.id, 1, "Late".into(), p.base_url.clone(), Some(secret()))
+        .update(
+            &p.id,
+            1,
+            "Late".into(),
+            p.base_url.clone(),
+            Some(secret()),
+            None
+        )
         .is_err());
     let changed = store
         .update(
@@ -122,6 +136,7 @@ fn crud_reload_origin_and_revision_binding() {
             "Fresh".into(),
             "https://elsewhere.test".into(),
             Some(secret()),
+            None,
         )
         .unwrap();
     store.delete(&p.id, changed.revision).unwrap();
@@ -143,6 +158,7 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
             "Keep local name".into(),
             "https://example.test/".into(),
             secret(),
+            None,
         )
         .unwrap();
     // Saving default metadata retains the original credential context and ciphertext.
@@ -165,7 +181,7 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
         }),
     };
     let next = store
-        .update_with_metadata(
+        .update(
             &p.id,
             1,
             p.name.clone(),
@@ -178,7 +194,7 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
     assert_eq!(next.id, p.id);
     assert!(!store.is_current(&p).unwrap());
     assert!(store
-        .update_with_metadata(
+        .update(
             &p.id,
             1,
             p.name.clone(),
@@ -210,7 +226,7 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
         "another-cli"
     );
     let disabled = restarted
-        .update_with_metadata(
+        .update(
             &p.id,
             2,
             p.name.clone(),
@@ -239,7 +255,7 @@ fn metadata_restart_legacy_credential_and_revision_continuity() {
         .args
         .push("bad\narg".into());
     assert!(restarted
-        .update_with_metadata(&p.id, 3, p.name, p.base_url, None, Some(invalid))
+        .update(&p.id, 3, p.name, p.base_url, None, Some(invalid))
         .is_err());
     assert_eq!(std::fs::read(path).unwrap(), raw);
     assert_eq!(restarted.list().unwrap(), vec![disabled]);
@@ -250,7 +266,12 @@ fn corruption_and_wrong_context_fail_closed() {
     let path = dir.path().join("hosts.json");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Fixture".into(), "https://example.test".into(), secret())
+        .add(
+            "Fixture".into(),
+            "https://example.test".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     let original = std::fs::read(&path).unwrap();
     for field in ["revision", "openab_pty_url", "id"] {
@@ -275,7 +296,12 @@ fn failed_windows_replace_preserves_disk_and_memory() {
     let path = dir.path().join("hosts.json");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let p = store
-        .add("Fixture".into(), "https://example.test".into(), secret())
+        .add(
+            "Fixture".into(),
+            "https://example.test".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     let original = std::fs::read(&path).unwrap();
     let held = std::fs::OpenOptions::new()
@@ -284,7 +310,7 @@ fn failed_windows_replace_preserves_disk_and_memory() {
         .open(&path)
         .unwrap();
     assert!(store
-        .update_with_metadata(
+        .update(
             &p.id,
             p.revision,
             "Changed".into(),
@@ -307,7 +333,12 @@ fn concurrent_mutations_cannot_accept_two_old_revisions() {
     let store =
         Arc::new(HostStore::load(dir.path().join("hosts.json"), Arc::new(FixtureCipher)).unwrap());
     let p = store
-        .add("Fixture".into(), "https://example.test".into(), secret())
+        .add(
+            "Fixture".into(),
+            "https://example.test".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     let mut workers = Vec::new();
     for _ in 0..8 {
@@ -315,7 +346,7 @@ fn concurrent_mutations_cannot_accept_two_old_revisions() {
         let p = p.clone();
         workers.push(std::thread::spawn(move || {
             store
-                .update(&p.id, 1, "Updated".into(), p.base_url, None)
+                .update(&p.id, 1, "Updated".into(), p.base_url, None, None)
                 .is_ok()
         }));
     }
@@ -493,7 +524,7 @@ fn development_mode_defaults_off_and_survives_connection_saves() {
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     assert!(!store.development_mode().unwrap());
     let host = store
-        .add("Local".into(), "https://127.0.0.1/".into(), secret())
+        .add("Local".into(), "https://127.0.0.1/".into(), secret(), None)
         .unwrap();
     assert!(!store.development_mode().unwrap());
     store.set_development_mode(true).unwrap();
@@ -503,6 +534,7 @@ fn development_mode_defaults_off_and_survives_connection_saves() {
             host.revision,
             "Renamed".into(),
             host.base_url,
+            None,
             None,
         )
         .unwrap();
@@ -987,7 +1019,6 @@ async fn broker_exchange_returns_the_framed_reply_verbatim() {
     let handle = SessionHandle::tls_fixture_attach(tls_snapshot(origin), wss_grant(), 0, 1, &ca)
         .await
         .unwrap();
-    handle.preview_flow();
     let status = broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce)
         .await
         .unwrap();
@@ -1027,7 +1058,6 @@ async fn broker_exchange_rejects_malformed_result_before_a_valid_one() {
     let handle = SessionHandle::tls_fixture_attach(tls_snapshot(origin), wss_grant(), 0, 1, &ca)
         .await
         .unwrap();
-    handle.preview_flow();
     assert!(matches!(
         broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce).await,
         Err(SessionError::Protocol)
@@ -1056,7 +1086,6 @@ async fn broker_exchange_rejects_malformed_result_before_a_valid_one() {
     let handle = SessionHandle::tls_fixture_attach(tls_snapshot(origin), wss_grant(), 0, 1, &ca)
         .await
         .unwrap();
-    handle.preview_flow();
     assert!(matches!(
         broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce).await,
         Err(SessionError::Protocol)
@@ -1077,7 +1106,6 @@ async fn preview_burst_larger_than_terminal_queue_is_acknowledged_without_slow_c
     let handle = SessionHandle::tls_fixture_attach(tls_snapshot(origin), wss_grant(), 0, 1, &ca)
         .await
         .unwrap();
-    handle.preview_flow();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let mut received = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1563,7 +1591,14 @@ fn single_toml_missing_credential_edit_export_import_and_fill() {
     assert!(!p.credential_present);
     assert!(store.snapshot(&p.id).is_err());
     let p = store
-        .update(&p.id, p.revision, "Edited".into(), p.base_url.clone(), None)
+        .update(
+            &p.id,
+            p.revision,
+            "Edited".into(),
+            p.base_url.clone(),
+            None,
+            None,
+        )
         .unwrap();
     assert!(!p.credential_present);
     let payload = store
@@ -1613,6 +1648,7 @@ fn single_toml_missing_credential_edit_export_import_and_fill() {
             p.name.clone(),
             p.base_url.clone(),
             Some(secret()),
+            None,
         )
         .unwrap();
     assert_eq!(p.id, "legacy-host");
@@ -1639,7 +1675,12 @@ fn single_toml_external_changes_refuse_stale_operations() {
         let path = dir.path().join("connections.toml");
         let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
         let p = store
-            .add("Fixture".into(), "https://example.test/".into(), secret())
+            .add(
+                "Fixture".into(),
+                "https://example.test/".into(),
+                secret(),
+                None,
+            )
             .unwrap();
         match replacement {
             Some(text) => std::fs::write(&path, text).unwrap(),
@@ -1647,12 +1688,24 @@ fn single_toml_external_changes_refuse_stale_operations() {
         }
         assert!(matches!(store.snapshot(&p.id), Err(ApiError::StateChanged)));
         assert!(matches!(store.is_current(&p), Err(ApiError::StateChanged)));
+        // Every snapshot-backed reader shares the same fingerprint check:
+        // hosts, desktops and the development flag can never drift.
+        assert!(matches!(store.list(), Err(ApiError::StateChanged)));
+        assert!(matches!(store.desktops(), Err(ApiError::StateChanged)));
+        assert!(matches!(
+            store.development_mode(),
+            Err(ApiError::StateChanged)
+        ));
+        assert!(matches!(
+            store.desktop("3f6b1c2e-8a4d-4e5f-9b7c-0d1e2f3a4b5c"),
+            Err(ApiError::StateChanged)
+        ));
         assert!(matches!(
             store.delete(&p.id, p.revision),
             Err(ApiError::StateChanged)
         ));
         assert!(matches!(
-            store.add("Fresh".into(), "https://fresh.test/".into(), secret()),
+            store.add("Fresh".into(), "https://fresh.test/".into(), secret(), None),
             Err(ApiError::StateChanged)
         ));
         assert!(HostStore::load(path.clone(), Arc::new(FixtureCipher))
@@ -1665,6 +1718,126 @@ fn single_toml_external_changes_refuse_stale_operations() {
             None => assert!(!path.exists()),
         }
     }
+}
+
+#[test]
+fn external_source_io_failures_keep_storage_or_protocol_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret(), None)
+        .unwrap();
+    // An over-bound external file is a Protocol violation, never a
+    // fingerprint conflict — ensure_source must not flatten it into
+    // StateChanged.
+    std::fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
+    assert!(matches!(store.list(), Err(ApiError::Protocol)));
+    // A symlinked catalog path is an OS-level hazard (Storage), also
+    // distinct from StateChanged.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.path().join("target.toml");
+        std::fs::write(&target, "connections = []\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(matches!(store.list(), Err(ApiError::Storage)));
+        assert!(matches!(store.desktops(), Err(ApiError::Storage)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_dir_permissions_are_tightened_and_link_squatting_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret(), None)
+        .unwrap();
+    let lock_dir = dir.path().join(".art-term-lock");
+    let lock = lock_dir.join("lock");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // Creation is owner-only up front: dir 0700, sidecar 0600.
+    assert_eq!(mode(&lock_dir), 0o700);
+    assert_eq!(mode(&lock), 0o600);
+    // A pre-loosened directory/sidecar is tightened in place on the
+    // next save — it is our reserved namespace, never a secrets file.
+    std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+    store
+        .add(
+            "Second".into(),
+            "https://second.test".into(),
+            secret(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(mode(&lock_dir), 0o700);
+    assert_eq!(mode(&lock), 0o600);
+    // A symlink squatting on the lock DIRECTORY is a loud Storage
+    // error, not a silent follow.
+    std::fs::remove_dir_all(&lock_dir).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &lock_dir).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        store.add("Third".into(), "https://third.test".into(), secret(), None),
+        Err(ApiError::Storage)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A symlinked `lock` sidecar is rejected by O_NOFOLLOW.
+    std::fs::remove_file(&lock_dir).unwrap();
+    std::fs::create_dir(&lock_dir).unwrap();
+    let real_lock = dir.path().join("real-lock");
+    std::fs::write(&real_lock, b"").unwrap();
+    std::os::unix::fs::symlink(&real_lock, &lock).unwrap();
+    assert!(matches!(
+        store.add("Third".into(), "https://third.test".into(), secret(), None),
+        Err(ApiError::Storage)
+    ));
+    // A hardlinked `lock` sidecar (nlink != 1) is rejected so chmod can
+    // never reach an inode shared under another name.
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::hard_link(&lock, dir.path().join("lock-alias")).unwrap();
+    assert!(matches!(
+        store.add("Third".into(), "https://third.test".into(), secret(), None),
+        Err(ApiError::Storage)
+    ));
+}
+
+#[test]
+fn removing_the_last_desktop_rewrites_schema6_as_schema5() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret(), None)
+        .unwrap();
+    let screen = store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("schema_version = 6"));
+    // Emptying the desktops set canonicalizes back to schema 5 — the
+    // `desktops` key disappears entirely rather than lingering empty.
+    store.delete_desktop(&screen.id, screen.revision).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("schema_version = 5"));
+    assert!(!text.contains("desktops"));
+    let reopened = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
+    assert!(reopened.desktops().unwrap().is_empty());
+    assert_eq!(reopened.list().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1751,7 +1924,12 @@ fn host_edits_preserve_valid_schema6_desktops_untouched() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let host = store
-        .add("Existing".into(), "https://example.test/".into(), secret())
+        .add(
+            "Existing".into(),
+            "https://example.test/".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     let desktop = store
         .save_desktop(
@@ -1772,10 +1950,16 @@ fn host_edits_preserve_valid_schema6_desktops_untouched() {
             "Renamed".into(),
             host.base_url.clone(),
             None,
+            None,
         )
         .unwrap();
     let added = store
-        .add("Second".into(), "https://second.test/".into(), secret())
+        .add(
+            "Second".into(),
+            "https://second.test/".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     store.delete(&edited.id, edited.revision).unwrap();
     store.delete(&added.id, added.revision).unwrap();
@@ -1842,7 +2026,12 @@ fn persist_io_failure_reports_storage_not_state_changed() {
     // Storage rather than StateChanged.
     let path = dir.path().join("missing").join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
-    let result = store.add("Fixture".into(), "https://example.test/".into(), secret());
+    let result = store.add(
+        "Fixture".into(),
+        "https://example.test/".into(),
+        secret(),
+        None,
+    );
     assert!(matches!(result, Err(ApiError::Storage)));
     assert!(!path.exists());
 }
@@ -1853,7 +2042,12 @@ fn standalone_desktop_roundtrip_backup_and_host_mutations_are_independent() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let host = store
-        .add("Host".into(), "https://host.example/".into(), secret())
+        .add(
+            "Host".into(),
+            "https://host.example/".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     let original = std::fs::read(&path).unwrap();
     let desktop = store
@@ -2019,7 +2213,7 @@ fn host_metadata_write_rejects_control_characters_in_display_name() {
         };
         assert!(
             store
-                .add_with_metadata(
+                .add(
                     "H".into(),
                     "https://h.example/".into(),
                     secret(),
@@ -2030,7 +2224,7 @@ fn host_metadata_write_rejects_control_characters_in_display_name() {
         );
     }
     let host = store
-        .add_with_metadata("H".into(), "https://h.example/".into(), secret(), None)
+        .add("H".into(), "https://h.example/".into(), secret(), None)
         .unwrap();
     for bad in ["Agent\n", "\tDesk"] {
         let metadata = ConnectionMetadata {
@@ -2039,7 +2233,7 @@ fn host_metadata_write_rejects_control_characters_in_display_name() {
         };
         assert!(
             store
-                .update_with_metadata(
+                .update(
                     &host.id,
                     host.revision,
                     "H".into(),
@@ -2057,7 +2251,7 @@ fn host_metadata_write_rejects_control_characters_in_display_name() {
         ..Default::default()
     };
     let updated = store
-        .update_with_metadata(
+        .update(
             &host.id,
             host.revision,
             "H".into(),
@@ -2144,7 +2338,7 @@ fn connection_order_is_persistent_bounded_and_keeps_credentials() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let a = store
-        .add_with_metadata(
+        .add(
             "A".into(),
             "https://a.test".into(),
             secret(),
@@ -2155,10 +2349,10 @@ fn connection_order_is_persistent_bounded_and_keeps_credentials() {
         )
         .unwrap();
     let h = store
-        .add("Host".into(), "https://h.test".into(), secret())
+        .add("Host".into(), "https://h.test".into(), secret(), None)
         .unwrap();
     let b = store
-        .add_with_metadata(
+        .add(
             "B".into(),
             "https://b.test".into(),
             secret(),
@@ -2206,7 +2400,7 @@ fn connection_alias_roundtrip_defaults_and_transfer_order() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let a = store
-        .add_with_metadata(
+        .add(
             "A".into(),
             "https://a.test".into(),
             secret(),
@@ -2221,7 +2415,7 @@ fn connection_alias_roundtrip_defaults_and_transfer_order() {
         Some("開發助手")
     );
     let b = store
-        .add("B".into(), "https://b.test".into(), secret())
+        .add("B".into(), "https://b.test".into(), secret(), None)
         .unwrap();
     let reloaded = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
     assert_eq!(reloaded.list().unwrap(), vec![a.clone(), b.clone()]);
@@ -2281,7 +2475,7 @@ fn connection_alias_roundtrip_defaults_and_transfer_order() {
         Some("開發助手")
     );
     let cleared = store
-        .update_with_metadata(
+        .update(
             &a.id,
             a.revision,
             a.name.clone(),
@@ -2304,7 +2498,7 @@ fn screen_order_preserves_tokens_and_export_order() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     let host = store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let a = store
         .save_desktop(
@@ -2379,7 +2573,7 @@ fn rejected_first_screen_import_never_consumes_the_desktop_backup() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(OversizeCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     // Enough sealed tokens to push the fully validated catalog over
@@ -2437,7 +2631,7 @@ fn failed_migration_persist_rolls_back_the_desktop_backup() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     let backup = super::profiles::backup_path(&path);
@@ -2480,7 +2674,7 @@ fn backup_survives_when_persist_fails_state_changed() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     let backup = super::profiles::backup_path(&path);
@@ -2514,7 +2708,7 @@ fn stale_instance_cannot_touch_the_migration_backup() {
     let path = dir.path().join("connections.toml");
     let stale = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     stale
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let before = std::fs::read(&path).unwrap();
     let backup = super::profiles::backup_path(&path);
@@ -2553,7 +2747,7 @@ fn migration_keeps_an_existing_backup_untouched() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let backup = super::profiles::backup_path(&path);
     // A leftover snapshot from an interrupted earlier attempt holds
@@ -2567,7 +2761,12 @@ fn migration_keeps_an_existing_backup_untouched() {
     }
     // The catalog is still schema-5 but was edited since the snapshot.
     store
-        .add("Second".into(), "https://second.test".into(), secret())
+        .add(
+            "Second".into(),
+            "https://second.test".into(),
+            secret(),
+            None,
+        )
         .unwrap();
     store
         .save_desktop(
@@ -2593,7 +2792,7 @@ fn remigration_after_removing_all_desktops_keeps_the_original_backup() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let backup = super::profiles::backup_path(&path);
     let desktop = store
@@ -2639,7 +2838,7 @@ fn custom_catalog_name_gets_its_own_backup_and_shared_lock() {
     let path = dir.path().join("custom.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     store
         .save_desktop(
@@ -2710,7 +2909,9 @@ fn catalogs_differing_only_by_trailing_dot_get_distinct_backups() {
     // one snapshot.
     for (name, url) in [("foo", "https://a.test"), ("foo.", "https://b.test")] {
         let store = HostStore::load(dir.path().join(name), Arc::new(FixtureCipher)).unwrap();
-        store.add("Host".into(), url.into(), secret()).unwrap();
+        store
+            .add("Host".into(), url.into(), secret(), None)
+            .unwrap();
         store
             .save_desktop(
                 None,
@@ -2743,7 +2944,7 @@ fn non_utf8_catalog_name_gets_a_distinct_backup() {
     let second = dir.path().join(std::ffi::OsStr::from_bytes(b"a\xfe.toml"));
     let store = HostStore::load(first, Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     store
         .save_desktop(
@@ -2765,7 +2966,7 @@ fn non_utf8_catalog_name_gets_a_distinct_backup() {
     // A second catalog whose lossy rendering collides must not share it.
     let other = HostStore::load(second, Arc::new(FixtureCipher)).unwrap();
     other
-        .add("Host".into(), "https://other.test".into(), secret())
+        .add("Host".into(), "https://other.test".into(), secret(), None)
         .unwrap();
     other
         .save_desktop(
@@ -2788,7 +2989,7 @@ fn writer_lock_serializes_concurrent_saves() {
     let path = dir.path().join("connections.toml");
     let store = Arc::new(HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap());
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let lock_path = dir.path().join(".art-term-lock").join("lock");
     assert!(lock_path.exists());
@@ -2807,7 +3008,12 @@ fn writer_lock_serializes_concurrent_saves() {
         // Signal immediately before entering `save`; the worker then
         // blocks inside `writer_lock` until the blocker releases.
         let _ = ready_tx.send(());
-        let result = worker.add("Blocked".into(), "https://blocked.test".into(), secret());
+        let result = worker.add(
+            "Blocked".into(),
+            "https://blocked.test".into(),
+            secret(),
+            None,
+        );
         let _ = done_tx.send(result.is_ok());
     });
     // Wait until the worker is inside (or about to enter) `save`, then
@@ -2839,10 +3045,10 @@ fn sibling_catalogs_share_the_same_writer_lock() {
     let store_b =
         Arc::new(HostStore::load(dir.path().join("b.toml"), Arc::new(FixtureCipher)).unwrap());
     store_a
-        .add("Host".into(), "https://a.test".into(), secret())
+        .add("Host".into(), "https://a.test".into(), secret(), None)
         .unwrap();
     store_b
-        .add("Host".into(), "https://b.test".into(), secret())
+        .add("Host".into(), "https://b.test".into(), secret(), None)
         .unwrap();
     let lock_path = dir.path().join(".art-term-lock").join("lock");
     assert!(lock_path.exists());
@@ -2859,7 +3065,12 @@ fn sibling_catalogs_share_the_same_writer_lock() {
     let worker = store_b.clone();
     let handle = std::thread::spawn(move || {
         let _ = ready_tx.send(());
-        let result = worker.add("Blocked".into(), "https://blocked.test".into(), secret());
+        let result = worker.add(
+            "Blocked".into(),
+            "https://blocked.test".into(),
+            secret(),
+            None,
+        );
         let _ = done_tx.send(result.is_ok());
     });
     ready_rx
@@ -2884,7 +3095,7 @@ fn writer_lock_is_held_while_persist_runs() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     // Deterministic proof that the flock covers the persist itself:
     // the armed fault runs INSIDE persist_bytes while save() holds the
@@ -2935,7 +3146,9 @@ fn lock_and_backup_namespaces_never_collide() {
         ("team.pre-desktops", "https://pre.test"),
     ] {
         let store = HostStore::load(dir.path().join(name), Arc::new(FixtureCipher)).unwrap();
-        store.add("Host".into(), url.into(), secret()).unwrap();
+        store
+            .add("Host".into(), url.into(), secret(), None)
+            .unwrap();
         store
             .save_desktop(
                 None,
@@ -2979,7 +3192,7 @@ fn stray_file_at_lock_dir_path_fails_loudly() {
     let path = dir.path().join("x.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     // Squat the shared lock directory name with a regular file. The
     // save must fail loudly with Storage rather than silently
@@ -2989,7 +3202,12 @@ fn stray_file_at_lock_dir_path_fails_loudly() {
     std::fs::write(&lock_dir, b"not a dir").unwrap();
     let before = std::fs::read(&path).unwrap();
     assert!(matches!(
-        store.add("Second".into(), "https://second.test".into(), secret()),
+        store.add(
+            "Second".into(),
+            "https://second.test".into(),
+            secret(),
+            None
+        ),
         Err(ApiError::Storage)
     ));
     assert!(matches!(
@@ -3019,7 +3237,7 @@ fn long_catalog_names_use_bounded_derived_sidecars() {
     let path = dir.path().join(&name);
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     store
         .save_desktop(
@@ -3052,7 +3270,12 @@ fn long_catalog_names_use_bounded_derived_sidecars() {
         .contains("https://host.test"));
     // Host-only saves keep working too (lock dir derivation bounded).
     store
-        .add("Second".into(), "https://second.test".into(), secret())
+        .add(
+            "Second".into(),
+            "https://second.test".into(),
+            secret(),
+            None,
+        )
         .unwrap();
 }
 
@@ -3062,7 +3285,7 @@ fn catalog_paths_inside_the_lock_namespace_are_rejected() {
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
     store
-        .add("Host".into(), "https://host.test".into(), secret())
+        .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     // The shared `.art-term-lock/` directory now exists with `lock`
     // inside; a catalog pointed INTO the reserved namespace must be
@@ -3075,6 +3298,9 @@ fn catalog_paths_inside_the_lock_namespace_are_rejected() {
         dir.path().join(".art-term-lock").join("backup"),
         dir.path().join(".ART-TERM-LOCK").join("lock"),
         dir.path().join(".art-term-loc\u{212A}"),
+        // Default-ignorable fold: casefold removes ZWJ, so this spells
+        // the reserved name on fold-aware filesystems too.
+        dir.path().join(".art-term-loc\u{200D}k"),
     ] {
         assert!(
             matches!(
@@ -3091,7 +3317,7 @@ fn catalog_paths_inside_the_lock_namespace_are_rejected() {
     let ordinary = dir.path().join("x.art-term-lock");
     let other = HostStore::load(ordinary, Arc::new(FixtureCipher)).unwrap();
     other
-        .add("Host".into(), "https://other.test".into(), secret())
+        .add("Host".into(), "https://other.test".into(), secret(), None)
         .unwrap();
     // The real catalog still works.
     store

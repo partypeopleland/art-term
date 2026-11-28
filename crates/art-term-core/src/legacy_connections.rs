@@ -552,6 +552,30 @@ coding_cli = { id = "another", name = "Another CLI", command = "another-cli", ar
         }
         assert!(parse(&many).is_err());
     }
+    #[test]
+    fn schema_v4_display_name_trims_blanks_and_rejects_raw_controls() {
+        // Inject `display_name` into the first UNIFIED connection.
+        let with_name = |value: &str| {
+            UNIFIED.replace(
+                r#"desktop_transport = "runtime-mcp""#,
+                &format!("desktop_transport = \"runtime-mcp\"\ndisplay_name = {value}"),
+            )
+        };
+        // A blank-after-trim value normalizes to None — the same rule
+        // schema v5 applies on the write path.
+        let parsed = parse(&with_name("\"   \"")).unwrap();
+        assert_eq!(parsed.connections[0].metadata.display_name, None);
+        let parsed = parse(&with_name("\"  Padded  \"")).unwrap();
+        assert_eq!(
+            parsed.connections[0].metadata.display_name.as_deref(),
+            Some("Padded")
+        );
+        // Control characters are rejected on the RAW value — surrounding
+        // padding must not launder "\tBad" or "Bad\nName" into clean text.
+        for bad in ["\"\\tBad\"", "\"  Bad\\nName  \""] {
+            assert!(parse(&with_name(bad)).is_err(), "accepted {bad}");
+        }
+    }
 
     /// The reviewed schema v3 contract — runtime agents only.
     pub(crate) const CONTRACT: &str = r##"

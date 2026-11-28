@@ -315,7 +315,7 @@ pub async fn gui_runtime_save_host(
             input.metadata = Some(metadata);
         }
         let profile = match (input.id, input.expected_revision) {
-            (Some(id), Some(revision)) => hosts.store()?.update_with_metadata(
+            (Some(id), Some(revision)) => hosts.store()?.update(
                 &id,
                 revision,
                 input.name,
@@ -323,7 +323,7 @@ pub async fn gui_runtime_save_host(
                 credential,
                 input.metadata,
             )?,
-            (None, None) => hosts.store()?.add_with_metadata(
+            (None, None) => hosts.store()?.add(
                 input.name,
                 input.base_url,
                 credential.ok_or(ApiError::Protocol)?,

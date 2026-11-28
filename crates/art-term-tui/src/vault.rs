@@ -346,11 +346,10 @@ impl Vault {
         key: Zeroizing<[u8; KEY_BYTES]>,
         lock: Arc<VaultLock>,
     ) -> Result<Self, ApiError> {
+        // HostStore::load already validated and unsealed every stored
+        // Screen credential at startup; nothing left to re-check here.
         let store = HostStore::load(paths.config, Arc::new(TtyCipher { key, _lock: lock }))
             .map_err(|_| ApiError::Storage)?;
-        for screen in store.desktops().map_err(|_| ApiError::Storage)? {
-            store.desktop(&screen.id).map_err(|_| ApiError::Storage)?;
-        }
         Ok(Self {
             store: Arc::new(store),
         })
@@ -459,6 +458,7 @@ mod tests {
                 "Fixture Host".into(),
                 "https://fixture.example".into(),
                 secret("host-fixture-secret"),
+                None,
             )
             .unwrap();
         let screen = store
@@ -606,6 +606,7 @@ mod tests {
                 "Host".into(),
                 "https://fixture.example".into(),
                 secret("token"),
+                None,
             )
             .unwrap();
         drop(vault);

@@ -74,7 +74,7 @@ Windows／Android 在 **設定 → 連線設定** 提供 **開發模式：略過
 
 Screen 保存於同一檔案的 `desktops` 集合，欄位是 id、revision、name、mcp_url、token_ciphertext；沒有明文 token 欄位。它不是 category=screen 的 Runtime Host，也不需要 openab-pty URL。全站設定提供新增、編輯、刪除；Main 的 Screens 顯示已保存清單與數量。建立 Host／Shell 不必先有 Screen，刪 Host 也不刪 Screen。
 
-MCP URL 可包含服務路徑，例如虛構的 `https://screen.example.test/mcp`，不得含帳密、query、fragment。HTTPS 驗證正常 TLS；HTTP 只允許 loopback 或 Tailnet 範圍，DNS 每次連線重新核對並固定到合格位址，詳見[傳輸規則](desktop.md#原生-mcp-傳輸)。token 是最多 1024 bytes 的可見 ASCII，保存使用獨立 domain、id、URL、revision 的 CredentialCipher context，沿用平台金鑰但不與 Runtime 憑證互換。
+MCP URL 的路徑固定為 `/mcp`（例如虛構的 `https://screen.example.test/mcp`），不得含帳密、query、fragment。HTTPS 驗證正常 TLS；HTTP 只允許 loopback 或 Tailnet 範圍，DNS 每次連線重新核對並固定到合格位址，詳見[傳輸規則](desktop.md#原生-mcp-傳輸)。token 是最多 1024 bytes 的可見 ASCII，保存使用獨立 domain、id、URL、revision 的 CredentialCipher context，沿用平台金鑰但不與 Runtime 憑證互換。
 
 同 URL 編輯可不重填 token，改 URL 必須重填；revision 更新後重新 seal。讀回介面只提供非秘密 metadata，不回填密文內的 token。設定刪除、修改或檔案外部變更後，過期 snapshot 不得重新啟用預覽或工具。Host CRUD 與僅 Host 的匯入保留完整 Screen 集合；[連線搬移](connection-transfer.md)亦可選取獨立 Screens，含 token 時整份密碼加密，目的裝置重新保護。
 
