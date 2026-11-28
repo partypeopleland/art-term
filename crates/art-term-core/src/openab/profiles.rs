@@ -280,6 +280,34 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
     source.map(|bytes| Sha256::digest(bytes).to_vec())
 }
+/// Win32 strips trailing dots and spaces from every path component, so
+/// a catalog named `x.art-term-lock.` resolves to `x.art-term-lock` —
+/// inside the reserved namespace — while its literal spelling fails a
+/// naive suffix check. Normalize the final component the same way
+/// Win32 does before sidecar derivation so `foo.` derives `foo`'s
+/// sidecars (Windows cannot distinguish them anyway). Other platforms
+/// keep names verbatim — trailing dots are legal there.
+#[cfg(windows)]
+fn normalized_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    while matches!(units.last(), Some(0x2E | 0x20)) {
+        units.pop();
+    }
+    std::ffi::OsString::from_wide(&units)
+}
+/// Non-Windows: names pass through unchanged.
+#[cfg(not(windows))]
+fn normalized_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    name.to_os_string()
+}
+/// Apply `normalized_component` to the path's final component.
+fn normalized_identity(path: PathBuf) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent.join(normalized_component(name)),
+        _ => path,
+    }
+}
 /// Canonical identity for sidecar derivation: resolves the catalog's
 /// real parent directory and on-disk file name so alias spellings —
 /// case differences on case-insensitive filesystems, `foo` vs `foo.`
@@ -289,18 +317,22 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
 /// first successful save then makes later `canonicalize` calls
 /// converge. Residual micro-race: two stores creating the same catalog
 /// under different alias spellings before either file exists derive
-/// different lock dirs — `ensure_source`'s fingerprint check still
-/// guards the catalog content itself.
+/// different lock dirs — `persist_bytes`'s `persist_noclobber` on the
+/// absent-catalog path still prevents a silent last-write-wins, and
+/// `ensure_source`'s fingerprint check guards the catalog content
+/// itself.
 fn catalog_identity(path: &Path) -> PathBuf {
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return canonical;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => fs::canonicalize(parent)
-            .map(|dir| dir.join(name))
-            .unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
-    }
+    let identity = if let Ok(canonical) = fs::canonicalize(path) {
+        canonical
+    } else {
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => fs::canonicalize(parent)
+                .map(|dir| dir.join(name))
+                .unwrap_or_else(|_| path.to_path_buf()),
+            _ => path.to_path_buf(),
+        }
+    };
+    normalized_identity(identity)
 }
 /// Per-catalog sidecar directory name from a (canonical) file name:
 /// the name verbatim plus `.art-term-lock` (`connections.toml` ->
@@ -518,27 +550,23 @@ fn context(profile: &HostProfile) -> CredentialContext {
         revision: profile.revision,
     }
 }
-/// `.art-term-lock` suffix test on one path component. Unix keeps an
-/// exact byte match — an uppercase `X.ART-TERM-LOCK` is a genuinely
-/// different name there. Windows and macOS filesystems are
-/// case-insensitive, so `X.ART-TERM-LOCK/lock` resolves INTO our lock
-/// directory; the suffix check must therefore be ASCII
-/// case-insensitive on those targets or a case-aliased catalog path
-/// would slip past `check_path` and its save could atomically replace
-/// the lock inode. The suffix is pure ASCII, so comparing the raw
-/// `OsStr` bytes is sufficient even for non-UTF-8 names.
+/// `.art-term-lock` suffix test on one path component. The compare is
+/// ASCII case-insensitive on EVERY platform: ext4 supports per-directory
+/// casefold on Linux (where `X.ART-TERM-LOCK` can resolve into our lock
+/// dir) and glibc `realpath` preserves the supplied spelling, so an
+/// exact-byte check would let a case alias slip through anywhere.
+/// Over-rejecting a bizarre user directory like `Foo.Art-Term-Lock`
+/// is harmless — it sits inside our reserved-ish namespace anyway.
+/// On Windows the component is first normalized for Win32's trailing
+/// dot/space stripping (`x.art-term-lock.` resolves to
+/// `x.art-term-lock`). The suffix is pure ASCII, so comparing raw
+/// bytes — after normalization — is sufficient even for non-UTF-8
+/// names.
 fn is_lock_component(name: &std::ffi::OsStr) -> bool {
     const SUFFIX: &[u8] = b".art-term-lock";
-    let bytes = name.as_encoded_bytes();
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        bytes.len() >= SUFFIX.len()
-            && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        bytes.ends_with(SUFFIX)
-    }
+    let normalized = normalized_component(name);
+    let bytes = normalized.as_encoded_bytes();
+    bytes.len() >= SUFFIX.len() && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
 }
 fn has_lock_component(path: &Path) -> bool {
     path.components().any(|c| is_lock_component(c.as_os_str()))
@@ -551,9 +579,10 @@ fn check_path(path: &Path) -> Result<(), ApiError> {
     // reserved for catalog file names themselves so a catalog can
     // never squat on another catalog's lock directory name. Both the
     // literal spelling AND the canonicalized identity are checked —
-    // on case-insensitive volumes an alias like `X.ART-TERM-LOCK`
-    // resolves into the real lock dir even when the literal component
-    // bytes differ.
+    // on case-insensitive or casefolded volumes an alias like
+    // `X.ART-TERM-LOCK` resolves into the real lock dir even when the
+    // literal component bytes differ, and Win32 trailing dot/space
+    // normalization is applied per component.
     if has_lock_component(path) || has_lock_component(&catalog_identity(path)) {
         return Err(ApiError::Protocol);
     }
@@ -945,8 +974,9 @@ impl HostStore {
         // silently overwrite the earlier one. `AlreadyExists` means a
         // competing creator won — our snapshot is stale, so this is a
         // `StateChanged`, not a storage failure. `tempfile`'s
-        // `persist_noclobber` uses the same atomic primitive on every
-        // platform (no remove-first on Windows either).
+        // `persist_noclobber` is atomic per-platform (MoveFileExW on
+        // Windows, rename/link primitives elsewhere) — it never does
+        // remove-first on any platform.
         if state.fingerprint.is_none() {
             match temp.persist_noclobber(&self.path) {
                 Ok(_) => Ok(()),

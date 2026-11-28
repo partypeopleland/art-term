@@ -3022,6 +3022,11 @@ fn catalog_paths_inside_the_lock_namespace_are_rejected() {
             .join("connections.toml.art-term-lock")
             .join("backup"),
         dir.path().join("squat.art-term-lock"),
+        // Case variants are rejected on every platform: ext4
+        // casefold dirs and case-insensitive volumes would resolve
+        // these into the real lock namespace.
+        dir.path().join("Squat.ART-TERM-Lock"),
+        dir.path().join("MixedCase.ArT-Term-lOcK").join("lock"),
     ] {
         assert!(
             matches!(
