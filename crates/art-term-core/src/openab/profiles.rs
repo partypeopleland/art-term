@@ -283,17 +283,16 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
 /// One-time pre-desktop snapshot path derived from the catalog file
 /// name: `connections.toml` -> `connections.pre-desktops.toml`,
 /// `custom.toml` -> `custom.pre-desktops.toml`, extensionless `foo` ->
-/// `foo.pre-desktops`, `foo.` -> `foo.pre-desktops`. Built from raw
-/// `OsStr` parts — never `to_string_lossy` — so non-UTF-8 names that
-/// differ only in replaced bytes cannot collide on one backup.
+/// `foo.pre-desktops`, `foo.` -> `foo.pre-desktops.` (the empty
+/// extension keeps its separator so the two never collide). Built from
+/// raw `OsStr` parts — never `to_string_lossy` — so non-UTF-8 names
+/// that differ only in replaced bytes cannot collide on one backup.
 pub(super) fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_os_string();
     name.push(".pre-desktops");
     if let Some(ext) = path.extension() {
-        if !ext.is_empty() {
-            name.push(".");
-            name.push(ext);
-        }
+        name.push(".");
+        name.push(ext);
     }
     path.with_file_name(name)
 }

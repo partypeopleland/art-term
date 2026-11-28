@@ -2671,12 +2671,45 @@ fn backup_path_maps_catalog_names_without_lossy_collisions() {
         PathBuf::from("/d/custom.pre-desktops.toml")
     );
     assert_eq!(map("foo"), PathBuf::from("/d/foo.pre-desktops"));
-    assert_eq!(map("name."), PathBuf::from("/d/name.pre-desktops"));
+    // `foo.` keeps its (empty) extension separator: distinct from `foo`.
+    assert_eq!(map("name."), PathBuf::from("/d/name.pre-desktops."));
+    assert_eq!(map("a.b."), PathBuf::from("/d/a.b.pre-desktops."));
     assert_eq!(
         map("archive.tar.gz"),
         PathBuf::from("/d/archive.tar.pre-desktops.gz")
     );
     assert_eq!(map(".hidden"), PathBuf::from("/d/.hidden.pre-desktops"));
+}
+
+#[cfg(unix)]
+#[test]
+fn catalogs_differing_only_by_trailing_dot_get_distinct_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    // `foo` and `foo.` are distinct catalogs (Windows cannot represent
+    // the trailing-dot name, so this is unix-only) and must not share
+    // one snapshot.
+    for (name, url) in [("foo", "https://a.test"), ("foo.", "https://b.test")] {
+        let store = HostStore::load(dir.path().join(name), Arc::new(FixtureCipher)).unwrap();
+        store.add("Host".into(), url.into(), secret()).unwrap();
+        store
+            .save_desktop(
+                None,
+                None,
+                "Screen".into(),
+                "https://screen.test/mcp".into(),
+                Some(secret()),
+            )
+            .unwrap();
+    }
+    let plain = std::fs::read(dir.path().join("foo.pre-desktops")).unwrap();
+    let dotted = std::fs::read(dir.path().join("foo.pre-desktops.")).unwrap();
+    assert!(String::from_utf8(plain.clone())
+        .unwrap()
+        .contains("https://a.test"));
+    assert!(String::from_utf8(dotted.clone())
+        .unwrap()
+        .contains("https://b.test"));
+    assert_ne!(plain, dotted);
 }
 
 #[cfg(unix)]
@@ -2774,4 +2807,44 @@ fn writer_lock_serializes_concurrent_saves() {
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("blocked.test"));
+}
+
+#[test]
+fn writer_lock_is_held_while_persist_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    // Deterministic proof that the flock covers the persist itself:
+    // the armed fault runs INSIDE persist_bytes while save() holds the
+    // writer lock, so an independent fd on the sidecar must fail
+    // try_lock there. try_lock never blocks, so this cannot deadlock
+    // even though the fault also runs under the state mutex.
+    let lock_path = dir.path().join("connections.toml.lock");
+    let fault_path = lock_path.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    store.arm_persist_fault(move || {
+        let sidecar = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fault_path)
+            .unwrap();
+        // Ok(()) = acquired (lock NOT held — bug); Err(WouldBlock) =
+        // held by save() as required.
+        let _ = tx.send(sidecar.try_lock().is_ok());
+        Ok(())
+    });
+    store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    assert!(!rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    assert!(lock_path.exists());
 }

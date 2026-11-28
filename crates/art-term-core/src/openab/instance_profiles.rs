@@ -271,6 +271,16 @@ fn validate_backup_file(path: &std::path::Path) -> Result<(), ApiError> {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(ApiError::Storage);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: symlink_metadata does not follow
+        // the final component, so ANY reparse point — including
+        // non-directory, non-symlink ones — is rejected outright.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(ApiError::Storage);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
