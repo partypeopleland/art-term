@@ -2652,11 +2652,7 @@ fn custom_catalog_name_gets_its_own_backup_and_lock() {
         .unwrap();
     // The snapshot and lock directory derive from the catalog file
     // name, so a custom catalog never shares `connections.*` artifacts.
-    assert!(dir
-        .path()
-        .join("custom.toml.art-term-lock")
-        .join("backup")
-        .exists());
+    assert!(dir.path().join("custom.pre-desktops.toml").exists());
     assert!(dir
         .path()
         .join("custom.toml.art-term-lock")
@@ -2668,29 +2664,26 @@ fn custom_catalog_name_gets_its_own_backup_and_lock() {
 #[test]
 fn backup_path_maps_catalog_names_without_lossy_collisions() {
     use std::path::{Path, PathBuf};
-    // backup_path = <file-name>.art-term-lock/backup under the
+    // backup_path = flat <stem>.pre-desktops<.ext> sibling under the
     // canonical parent; nonexistent parents keep the literal spelling.
     let map = |name: &str| super::profiles::backup_path(&Path::new("/d").join(name));
     assert_eq!(
         map("connections.toml"),
-        PathBuf::from("/d/connections.toml.art-term-lock/backup")
+        PathBuf::from("/d/connections.pre-desktops.toml")
     );
     assert_eq!(
         map("custom.toml"),
-        PathBuf::from("/d/custom.toml.art-term-lock/backup")
+        PathBuf::from("/d/custom.pre-desktops.toml")
     );
-    assert_eq!(map("foo"), PathBuf::from("/d/foo.art-term-lock/backup"));
+    assert_eq!(map("foo"), PathBuf::from("/d/foo.pre-desktops"));
     // The verbatim file name keeps trailing-dot catalogs distinct.
-    assert_eq!(map("name."), PathBuf::from("/d/name..art-term-lock/backup"));
-    assert_eq!(map("a.b."), PathBuf::from("/d/a.b..art-term-lock/backup"));
+    assert_eq!(map("name."), PathBuf::from("/d/name.pre-desktops."));
+    assert_eq!(map("a.b."), PathBuf::from("/d/a.b.pre-desktops."));
     assert_eq!(
         map("archive.tar.gz"),
-        PathBuf::from("/d/archive.tar.gz.art-term-lock/backup")
+        PathBuf::from("/d/archive.tar.pre-desktops.gz")
     );
-    assert_eq!(
-        map(".hidden"),
-        PathBuf::from("/d/.hidden.art-term-lock/backup")
-    );
+    assert_eq!(map(".hidden"), PathBuf::from("/d/.hidden.pre-desktops"));
 }
 
 #[cfg(unix)]
@@ -2713,8 +2706,8 @@ fn catalogs_differing_only_by_trailing_dot_get_distinct_backups() {
             )
             .unwrap();
     }
-    let plain = std::fs::read(dir.path().join("foo.art-term-lock").join("backup")).unwrap();
-    let dotted = std::fs::read(dir.path().join("foo..art-term-lock").join("backup")).unwrap();
+    let plain = std::fs::read(dir.path().join("foo.pre-desktops")).unwrap();
+    let dotted = std::fs::read(dir.path().join("foo.pre-desktops.")).unwrap();
     assert!(String::from_utf8(plain.clone())
         .unwrap()
         .contains("https://a.test"));
@@ -2748,12 +2741,11 @@ fn non_utf8_catalog_name_gets_a_distinct_backup() {
         .unwrap();
     let backup = dir
         .path()
-        .join(std::ffi::OsStr::from_bytes(b"a\xff.toml.art-term-lock"))
-        .join("backup");
+        .join(std::ffi::OsStr::from_bytes(b"a\xff.pre-desktops.toml"));
     assert!(backup.exists());
     assert!(!dir
         .path()
-        .join(std::ffi::OsStr::from_bytes(b"a\xfe.toml.art-term-lock"))
+        .join(std::ffi::OsStr::from_bytes(b"a\xfe.pre-desktops.toml"))
         .exists());
     // A second catalog whose lossy rendering collides must not share it.
     let other = HostStore::load(second, Arc::new(FixtureCipher)).unwrap();
@@ -2771,8 +2763,7 @@ fn non_utf8_catalog_name_gets_a_distinct_backup() {
         .unwrap();
     assert!(dir
         .path()
-        .join(std::ffi::OsStr::from_bytes(b"a\xfe.toml.art-term-lock"))
-        .join("backup")
+        .join(std::ffi::OsStr::from_bytes(b"a\xfe.pre-desktops.toml"))
         .exists());
 }
 
@@ -2876,10 +2867,10 @@ fn writer_lock_is_held_while_persist_runs() {
 #[test]
 fn lock_and_backup_namespaces_never_collide() {
     let dir = tempfile::tempdir().unwrap();
-    // Every sidecar — lock file AND pre-desktop backup — lives inside
-    // the catalog's own `<file-name>.art-term-lock/` directory, so no
-    // pair of arbitrary catalog filenames can produce colliding flat
-    // sidecar paths.
+    // The flat backup names and the lock DIRECTORY names derive from
+    // different suffixes, so no pair of arbitrary catalog filenames can
+    // make a backup path equal a lock path — and `check_path` reserves
+    // `.art-term-lock` so no catalog can squat on a lock dir.
     for (name, url) in [
         ("team.lock", "https://lock.test"),
         ("team.pre-desktops", "https://pre.test"),
@@ -2896,35 +2887,31 @@ fn lock_and_backup_namespaces_never_collide() {
             )
             .unwrap();
     }
-    // Each catalog's backup sits inside its OWN lock directory and
-    // holds that catalog's pre-desktop bytes.
-    for (dir_name, needle) in [
-        ("team.lock.art-term-lock", "https://lock.test"),
-        ("team.pre-desktops.art-term-lock", "https://pre.test"),
-    ] {
-        let sidecar = dir.path().join(dir_name);
-        assert!(std::fs::metadata(&sidecar).unwrap().is_dir());
-        let lock = std::fs::metadata(sidecar.join("lock")).unwrap();
-        assert!(lock.is_file() && lock.len() == 0);
-        let backup = std::fs::read(sidecar.join("backup")).unwrap();
-        assert!(String::from_utf8(backup).unwrap().contains(needle));
-    }
-    // The directory contains exactly the two catalogs and their two
-    // sidecar directories — no flat sidecar files at all.
-    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+    // Flat backups hold each catalog's own pre-desktop bytes — the
+    // second catalog's backup must NOT have been consumed by the
+    // first catalog's (former) lock name.
+    let backup_a = std::fs::read(dir.path().join("team.pre-desktops.lock")).unwrap();
+    let backup_b = std::fs::read(dir.path().join("team.pre-desktops.pre-desktops")).unwrap();
+    assert!(String::from_utf8(backup_a.clone())
         .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "team.lock",
-            "team.lock.art-term-lock",
-            "team.pre-desktops",
-            "team.pre-desktops.art-term-lock",
-        ]
-    );
+        .contains("https://lock.test"));
+    assert!(String::from_utf8(backup_b.clone())
+        .unwrap()
+        .contains("https://pre.test"));
+    assert_ne!(backup_a, backup_b);
+    // Locks are directories containing an empty `lock` file — never
+    // files that could be mistaken for backups.
+    for dir_name in ["team.lock.art-term-lock", "team.pre-desktops.art-term-lock"] {
+        let meta = std::fs::metadata(dir.path().join(dir_name)).unwrap();
+        assert!(meta.is_dir());
+        let lock = std::fs::metadata(dir.path().join(dir_name).join("lock")).unwrap();
+        assert!(lock.is_file() && lock.len() == 0);
+    }
+    // `team.pre-desktops.lock` is the flat backup FILE for `team.lock`,
+    // not a directory and not a lock artifact.
+    assert!(std::fs::metadata(dir.path().join("team.pre-desktops.lock"))
+        .unwrap()
+        .is_file());
 }
 
 #[cfg(unix)]
@@ -2965,9 +2952,10 @@ fn stray_file_at_lock_dir_path_fails_loudly() {
 #[test]
 fn long_catalog_names_use_bounded_derived_sidecars() {
     let dir = tempfile::tempdir().unwrap();
-    // ~240-byte name: file-name + ".art-term-lock" exceeds NAME_MAX
-    // (255), so the sidecar directory falls back to a bounded hashed
-    // name while the catalog itself (244 bytes) persists normally.
+    // ~240-byte stem: stem + ".pre-desktops.toml" exceeds NAME_MAX
+    // (255), and file-name + ".art-term-lock" does too, so both
+    // sidecars must fall back to bounded hashed names while the
+    // catalog itself (244 bytes) still persists normally.
     let name = format!("{}.toml", "a".repeat(240));
     let path = dir.path().join(&name);
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
@@ -2983,24 +2971,29 @@ fn long_catalog_names_use_bounded_derived_sidecars() {
             Some(secret()),
         )
         .unwrap();
-    // Exactly one *.art-term-lock directory, <= 255 bytes, holding
-    // both the empty lock file and the backup.
+    // Bounded names: flat backup `pre-desktops-<hash>.toml` file and a
+    // `<trunc>-<hash>.art-term-lock/` directory, all <= 255 bytes.
+    let mut backups = Vec::new();
     let mut lock_dirs = Vec::new();
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let entry = entry.unwrap();
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
-        if name.ends_with(".art-term-lock") {
+        if name.starts_with("pre-desktops-") {
+            backups.push(name);
+        } else if name.ends_with(".art-term-lock") {
             lock_dirs.push(name);
         }
     }
+    assert_eq!(backups.len(), 1);
     assert_eq!(lock_dirs.len(), 1);
-    assert!(lock_dirs[0].len() <= 255);
+    assert!(backups[0].len() <= 255 && lock_dirs[0].len() <= 255);
+    assert_ne!(backups[0], lock_dirs[0]);
     let sidecar = dir.path().join(&lock_dirs[0]);
     assert!(std::fs::metadata(&sidecar).unwrap().is_dir());
     assert_eq!(std::fs::metadata(sidecar.join("lock")).unwrap().len(), 0);
     // The backup holds the real pre-desktop catalog bytes.
-    let backup = std::fs::read(sidecar.join("backup")).unwrap();
+    let backup = std::fs::read(dir.path().join(&backups[0])).unwrap();
     assert!(String::from_utf8(backup)
         .unwrap()
         .contains("https://host.test"));

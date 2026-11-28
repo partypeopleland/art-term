@@ -346,14 +346,56 @@ fn lock_dir_path(path: &Path) -> PathBuf {
         None => PathBuf::from(name),
     }
 }
-/// One-time pre-desktop snapshot path INSIDE the per-catalog lock
-/// directory: `<file-name>.art-term-lock/backup`. Keeping every
-/// sidecar under the reserved directory makes flat-name collisions
-/// between arbitrary catalog filenames structurally impossible; the
-/// `.art-term-lock` suffix is rejected for catalog paths by
-/// `check_path`, so nothing else can occupy these names.
+/// Flat sidecar file name derived from a catalog path: `stem` +
+/// `.<marker>` + `.<ext>` on the catalog's real file name, computed on
+/// raw `OsStr` bytes via `file_stem`/`extension`/`with_file_name` —
+/// never `to_string_lossy` — so non-UTF-8 names that differ only in
+/// replaced bytes cannot collide, and the extension never contains a
+/// dot so marker names stay distinct.
+///
+/// NAME_MAX fallback: when stem + marker + extension would exceed 255
+/// bytes, the name becomes `<marker>-<16 hex of SHA-256(file_name)>.toml`
+/// — bounded, unique per catalog name, and still marker-distinct.
+fn derived_name(path: &Path, marker: &str) -> PathBuf {
+    const MAX_NAME: usize = 255;
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(marker);
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    if name.len() <= MAX_NAME {
+        return path.with_file_name(name);
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.file_name().unwrap_or_default().as_encoded_bytes());
+    let hash = digest[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    path.with_file_name(format!("{marker}-{hash}.toml"))
+}
+/// One-time pre-desktop snapshot path — a FLAT sibling of the catalog,
+/// derived from the same canonical identity as the lock directory so
+/// alias spellings converge: `connections.toml` ->
+/// `connections.pre-desktops.toml` (the released contract name),
+/// `custom.toml` -> `custom.pre-desktops.toml`, extensionless `foo` ->
+/// `foo.pre-desktops`, `foo.` -> `foo.pre-desktops.` (the empty
+/// extension keeps its separator so the two never collide).
+///
+/// Accepted residual (released behavior, documented in
+/// docs/refarch/connections.md): the flat name can collide with a
+/// lock DIRECTORY path only for adversarial catalog names — e.g.
+/// catalog `a.art-term-lock` derives backup `a.pre-desktops.art-term-lock`,
+/// which is also the lock dir of catalog `a.pre-desktops`. Both sides
+/// then fail loudly with `Storage` (a directory fails
+/// `validate_backup_file`; a file squatting on the lock dir fails
+/// `ensure_lock_dir`) — no corruption. A user catalog literally at a
+/// `*.pre-desktops.*` path is likewise treated as an existing backup
+/// by first-writer-wins.
 pub(super) fn backup_path(path: &Path) -> PathBuf {
-    lock_dir_path(path).join("backup")
+    derived_name(&catalog_identity(path), "pre-desktops")
 }
 /// Create (or validate) the per-catalog lock directory: it must be a
 /// real directory — creation refuses to touch anything else, and a
