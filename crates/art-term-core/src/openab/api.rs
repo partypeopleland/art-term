@@ -85,7 +85,7 @@ fn status_error(status: StatusCode) -> ApiError {
     }
 }
 const ADMIN_REPLY_MAX: usize = 1024 * 1024;
-pub fn validate_session_name(name: &str) -> Result<(), ApiError> {
+pub(crate) fn validate_session_name(name: &str) -> Result<(), ApiError> {
     if !(1..=32).contains(&name.len())
         || !name
             .bytes()
@@ -197,6 +197,10 @@ impl AdminClient {
     pub fn new() -> Result<Self, ApiError> {
         Self::with_development_mode(false)
     }
+    /// `enabled` installs a global TLS certificate-verification bypass for
+    /// every host this client talks to (see `dev_tls`). This whole
+    /// development-mode mechanism is slated for removal; tracked in
+    /// art-term issue #57.
     pub fn with_development_mode(enabled: bool) -> Result<Self, ApiError> {
         let builder = Self::secure_builder();
         let builder = if enabled {
@@ -214,8 +218,8 @@ impl AdminClient {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<Zeroizing<Vec<u8>>, ApiError> {
-        super::profiles::canonical_origin(&host.profile.base_url)?;
-        self.request_at(&host.profile.base_url, &host.credential, method, path, body)
+        let origin = super::profiles::canonical_origin(&host.profile.base_url)?;
+        self.request_at(&origin, &host.credential, method, path, body)
             .await
     }
     async fn request_at(
@@ -290,19 +294,6 @@ impl AdminClient {
                 host,
                 Method::POST,
                 &format!("admin/sessions/{name}/renew"),
-                None,
-            )
-            .await?;
-        parse_grant(&bytes, name)
-    }
-    /// Explicit user-directed restart only. Never called by reconnect logic.
-    pub async fn restart(&self, host: &HostSnapshot, name: &str) -> Result<SessionGrant, ApiError> {
-        validate_session_name(name)?;
-        let bytes = self
-            .request(
-                host,
-                Method::POST,
-                &format!("admin/sessions/{name}/restart"),
                 None,
             )
             .await?;

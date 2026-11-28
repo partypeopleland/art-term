@@ -1,6 +1,6 @@
 //! Strict, bounded portable connection files. Sensitive owners never implement IPC Serialize.
 use super::{api::ApiError, profiles::canonical_origin, secret::Secret};
-use crate::connections::{Category, CodingCli, ConnectionMetadata};
+use crate::connections::{Category, CodingCli, ConnectionMetadata, DesktopTransport};
 use aes_gcm::{
     aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Nonce,
@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use zeroize::Zeroizing;
 
 pub const MAX_FILE: usize = 2 * 1024 * 1024;
-pub const MAX_PAYLOAD: usize = 1024 * 1024;
+pub(crate) const MAX_PAYLOAD: usize = 1024 * 1024;
 const FORMAT: &str = "art-term-connections";
 const DOMAIN_V2: &[u8] = b"art-term-connections:v2:encrypted:argon2id:v19:m65536:t3:p4:aes-256-gcm";
 const DOMAIN: &[u8] = b"art-term-connections:v1:encrypted:argon2id:v19:m65536:t3:p4:aes-256-gcm";
@@ -24,7 +24,7 @@ struct Metadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
     category: Category,
-    desktop_transport: Option<String>,
+    desktop_transport: Option<DesktopTransport>,
     coding_cli: Option<Cli>,
 }
 #[derive(Serialize, Deserialize)]
@@ -40,7 +40,7 @@ impl From<&ConnectionMetadata> for Metadata {
         Self {
             display_name: m.display_name.clone(),
             category: m.category,
-            desktop_transport: m.desktop_transport.clone(),
+            desktop_transport: m.desktop_transport,
             coding_cli: m.coding_cli.as_ref().map(|c| Cli {
                 id: c.id.clone(),
                 name: c.name.clone(),
@@ -289,7 +289,8 @@ pub enum Decoded {
     Encrypted(LockedFile),
 }
 impl Payload {
-    pub fn validate(&mut self) -> Result<(), ApiError> {
+    /// Canonicalizes origins/URLs and display names, then enforces all bounds.
+    pub(crate) fn normalize_and_validate(&mut self) -> Result<(), ApiError> {
         if (self.entries.is_empty() && self.desktops.is_empty())
             || self.entries.len() > 64
             || self.desktops.len() > 64
@@ -405,7 +406,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, ApiError> {
                     })
                     .collect(),
             };
-            p.validate()?;
+            p.normalize_and_validate()?;
             Ok(Decoded::Public(p))
         }
         File::Encrypted(f) => {
@@ -500,17 +501,23 @@ pub fn unlock(file: LockedFile, password: Zeroizing<String>) -> Result<Payload, 
             })
             .collect(),
     };
-    p.validate()?;
+    p.normalize_and_validate()?;
     Ok(p)
 }
 pub fn encode(
     mut payload: Payload,
     password: Option<Zeroizing<String>>,
 ) -> Result<Vec<u8>, ApiError> {
-    payload.validate()?;
+    payload.normalize_and_validate()?;
     let version = payload.version();
     match password {
         None => {
+            // Public export is credential-free by contract; refuse to silently drop secrets.
+            if payload.entries.iter().any(|e| e.credential.is_some())
+                || payload.desktops.iter().any(|e| e.token.is_some())
+            {
+                return Err(ApiError::Protocol);
+            }
             let f = PublicFile {
                 format: FORMAT.into(),
                 version,

@@ -28,7 +28,9 @@ const OUTPUT_BYTES: usize = 512 * 1024;
 const SOCKET_BYTES: usize = 256 * 1024;
 const OUTPUT_EVENTS: usize = 128;
 const POLL_BYTES: usize = 64 * 1024;
+const POLL_EVENTS: usize = 64;
 const INPUT_BYTES: usize = 256 * 1024;
+const COMMAND_CHANNEL: usize = 32;
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Local binding snapshot for one runtime Shell. Officially the session
@@ -174,11 +176,14 @@ impl From<ApiError> for SessionError {
             ApiError::Capacity => Self::Capacity,
             ApiError::Throttled => Self::Throttled,
             ApiError::StateChanged => Self::StateChanged,
-            _ => Self::Transport,
+            ApiError::Transport => Self::Transport,
+            // Storage is an embedding-layer failure, not a wire transport
+            // drop; Internal keeps it distinguishable from Transport.
+            ApiError::Storage => Self::Internal,
         }
     }
 }
-pub fn close_error(code: u16) -> SessionError {
+pub(crate) fn close_error(code: u16) -> SessionError {
     match code {
         4001 => SessionError::TtlExpired,
         4002 => SessionError::TakenOver,
@@ -261,6 +266,8 @@ impl Drop for Input {
 enum Command {
     Input(Input),
     Resize(u16, u16),
+    // Wire ping exists for tests only; no production caller sends it.
+    #[cfg(test)]
     Ping,
 }
 pub struct SessionHandle {
@@ -410,6 +417,13 @@ impl SessionHandle {
         if local_generation == 0 {
             return Err(SessionError::Protocol);
         }
+        // A binding deserialized from disk or supplied by an embedder is
+        // untrusted input: re-check the same invariants the constructors
+        // enforce before the name reaches a request path.
+        super::api::validate_session_name(&binding.name)?;
+        if binding.generation == 0 {
+            return Err(SessionError::Protocol);
+        }
         let mut socket = connect(&binding, &token, since, connector).await?;
         let mut tracker = Tracker::new(since);
         let shared = Arc::new(Mutex::new(Shared {
@@ -480,7 +494,7 @@ impl SessionHandle {
         .await
         .map_err(|_| SessionError::Timeout)?;
         notice?;
-        let (commands, rx) = mpsc::channel(32);
+        let (commands, rx) = mpsc::channel(COMMAND_CHANNEL);
         let (cancel, cancel_rx) = watch::channel(false);
         let input_bytes = Arc::new(AtomicUsize::new(0));
         let preview_flow = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -511,10 +525,10 @@ impl SessionHandle {
     }
     /// Compatibility switch retained for callers; every terminal now uses
     /// bounded output backpressure, including work terminals.
-    pub fn preview_flow(&self) {
+    pub(crate) fn preview_flow(&self) {
         self.preview_flow.store(true, Ordering::SeqCst);
     }
-    pub async fn wait_output(&self) {
+    pub(crate) async fn wait_output(&self) {
         if self
             .shared
             .lock()
@@ -536,7 +550,9 @@ impl SessionHandle {
     }
     /// Pure local observation, not a guarantee of remote liveness. Never
     /// consumes events or changes batch/ACK/input state and sends no probe.
-    pub fn is_live(&self) -> Result<bool, SessionError> {
+    /// Currently exercised by tests only.
+    #[cfg(test)]
+    pub(crate) fn is_live(&self) -> Result<bool, SessionError> {
         let shared = self.shared.lock().map_err(|_| SessionError::Internal)?;
         Ok(shared.ended.is_none()
             && !*self.cancel.borrow()
@@ -558,7 +574,7 @@ impl SessionHandle {
         let mut events = Vec::new();
         let mut bytes = 0;
         let mut cursor = q.acknowledged;
-        while events.len() < 64 {
+        while events.len() < POLL_EVENTS {
             let Some(mut event) = q.events.pop_front() else {
                 break;
             };
@@ -664,14 +680,24 @@ impl SessionHandle {
         if !(1..=1000).contains(&rows) || !(1..=1000).contains(&cols) {
             return Err(SessionError::Protocol);
         }
-        self.commands
-            .try_send(Command::Resize(rows, cols))
-            .map_err(|_| SessionError::Capacity)
+        self.send_command(Command::Resize(rows, cols))
     }
-    pub fn ping(&self) -> Result<(), SessionError> {
-        self.commands
-            .try_send(Command::Ping)
-            .map_err(|_| SessionError::Capacity)
+    /// Wire ping has no production caller yet; kept for tests.
+    #[cfg(test)]
+    pub(crate) fn ping(&self) -> Result<(), SessionError> {
+        self.send_command(Command::Ping)
+    }
+    /// Same admission rule as `write`: a finished owner is StateChanged,
+    /// a full channel is Capacity — the two must not be conflated.
+    fn send_command(&self, command: Command) -> Result<(), SessionError> {
+        let q = self.shared.lock().map_err(|_| SessionError::Internal)?;
+        if q.ended.is_some() || *self.cancel.borrow() {
+            return Err(SessionError::StateChanged);
+        }
+        self.commands.try_send(command).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => SessionError::Capacity,
+            mpsc::error::TrySendError::Closed(_) => SessionError::StateChanged,
+        })
     }
     pub fn close(&self) {
         let _ = self.cancel.send(true);
@@ -787,8 +813,8 @@ async fn connect(
     since: u64,
     connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<Socket, SessionError> {
-    super::profiles::canonical_origin(&binding.profile.base_url)?;
-    let mut url = url::Url::parse(&binding.profile.base_url).map_err(|_| SessionError::Protocol)?;
+    let origin = super::profiles::canonical_origin(&binding.profile.base_url)?;
+    let mut url = url::Url::parse(&origin).map_err(|_| SessionError::Protocol)?;
     url.set_scheme("wss").map_err(|_| SessionError::Protocol)?;
     url.set_path(&format!("/pty/{}", binding.name));
     url.query_pairs_mut()
@@ -829,44 +855,118 @@ async fn owner(
     output_drained: Arc<tokio::sync::Notify>,
 ) {
     let mut sent_input = false;
-    let result:Result<(),SessionError>=async {
+    let result: Result<(), SessionError> = async {
         loop {
             // Reserve capacity for a whole allowed WebSocket message (which
             // can split into historical/live events). Keep commands and cancel
             // responsive while renderer ACKs release bounded output capacity.
             let paused = {
                 let q = shared.lock().map_err(|_| SessionError::Internal)?;
-                q.pending.is_some() || q.bytes > OUTPUT_BYTES - SOCKET_BYTES || q.events.len() > OUTPUT_EVENTS - 2
+                q.pending.is_some()
+                    || q.bytes > OUTPUT_BYTES - SOCKET_BYTES
+                    || q.events.len() > OUTPUT_EVENTS - 2
             };
-            tokio::select!{ biased;
-                _=cancel.changed()=>{let _=tokio::time::timeout(Duration::from_millis(250),socket.send(Message::Text("{\"v\":1,\"type\":\"detach\"}".into()))).await;let _=tokio::time::timeout(Duration::from_millis(250),socket.close(None)).await;return Err(SessionError::Cancelled)}
-                command=commands.recv()=>{
-                    let Some(command)=command else{return Err(SessionError::Cancelled)};
-                    let message=match &command {Command::Input(input)=>Message::Binary(input.bytes.clone()),Command::Resize(rows,cols)=>Message::Text(serde_json::json!({"v":1,"type":"resize","rows":rows,"cols":cols}).to_string()),Command::Ping=>Message::Text("{\"v\":1,\"type\":\"ping\"}".into())};
-                    let result=tokio::time::timeout(Duration::from_secs(2),socket.send(message)).await;
-                    if matches!(command,Command::Input(_)) && !matches!(&result,Ok(Ok(()))) {if let Ok(mut q)=shared.lock(){q.input_uncertain=true;}return Err(SessionError::InputUncertain)}
-                    result.map_err(|_|SessionError::Timeout)?.map_err(ws_error)?;
-                    if matches!(command,Command::Input(_)){sent_input=true;}
+            tokio::select! { biased;
+                _ = cancel.changed() => {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        socket.send(Message::Text("{\"v\":1,\"type\":\"detach\"}".into())),
+                    )
+                    .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(250), socket.close(None)).await;
+                    return Err(SessionError::Cancelled);
                 }
-                _=output_drained.notified(), if paused => {}
-                message=socket.next(), if !paused =>{
-                    let message=message.ok_or(SessionError::Transport)?.map_err(ws_error)?;
-                    let events=match message {
-                        Message::Binary(bytes)=>tracker.bytes(bytes)?,
-                        Message::Text(text)=>{if text.len()>8192{return Err(SessionError::Protocol)}let control:Control=serde_json::from_str(&text).map_err(|_|SessionError::Protocol)?;if control.v!=1{return Err(SessionError::Protocol)}
-                            match control.kind.as_str(){"gap"=>{let dropped=control.bytes_dropped.ok_or(SessionError::Protocol)?;tracker.pre_gap(dropped)?;vec![OutputEvent::Gap{bytes_dropped:dropped,resume_offset:tracker.next}]},"ttl-warning"=>vec![OutputEvent::TtlWarning{seconds_remaining:control.seconds_remaining.ok_or(SessionError::Protocol)?,absolute:control.absolute.ok_or(SessionError::Protocol)?}],"pong"=>Vec::new(),"shutting-down"=>return Err(SessionError::Replacement),_=>return Err(SessionError::Protocol)}},
-                        Message::Close(frame)=>return Err(frame.map(|f|close_error(f.code.into())).unwrap_or(SessionError::Transport)),
-                        Message::Ping(payload)=>{tokio::time::timeout(Duration::from_secs(2),socket.send(Message::Pong(payload))).await.map_err(|_|SessionError::Timeout)?.map_err(ws_error)?;Vec::new()},Message::Pong(_)=>Vec::new(),_=>return Err(SessionError::Protocol)};
+                command = commands.recv() => {
+                    let Some(command) = command else {
+                        return Err(SessionError::Cancelled);
+                    };
+                    let is_input = matches!(command, Command::Input(_));
+                    let message = match &command {
+                        Command::Input(input) => Message::Binary(input.bytes.clone()),
+                        Command::Resize(rows, cols) => Message::Text(
+                            serde_json::json!({"v":1,"type":"resize","rows":rows,"cols":cols})
+                                .to_string(),
+                        ),
+                        #[cfg(test)]
+                        Command::Ping => Message::Text("{\"v\":1,\"type\":\"ping\"}".into()),
+                    };
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(2), socket.send(message)).await;
+                    if is_input && !matches!(&result, Ok(Ok(()))) {
+                        if let Ok(mut q) = shared.lock() {
+                            q.input_uncertain = true;
+                        }
+                        return Err(SessionError::InputUncertain);
+                    }
+                    result.map_err(|_| SessionError::Timeout)?.map_err(ws_error)?;
+                    if is_input {
+                        sent_input = true;
+                    }
+                }
+                _ = output_drained.notified(), if paused => {}
+                message = socket.next(), if !paused => {
+                    let message = message.ok_or(SessionError::Transport)?.map_err(ws_error)?;
+                    let events = match message {
+                        Message::Binary(bytes) => tracker.bytes(bytes)?,
+                        Message::Text(text) => {
+                            if text.len() > 8192 {
+                                return Err(SessionError::Protocol);
+                            }
+                            let control: Control =
+                                serde_json::from_str(&text).map_err(|_| SessionError::Protocol)?;
+                            if control.v != 1 {
+                                return Err(SessionError::Protocol);
+                            }
+                            match control.kind.as_str() {
+                                "gap" => {
+                                    let dropped =
+                                        control.bytes_dropped.ok_or(SessionError::Protocol)?;
+                                    tracker.pre_gap(dropped)?;
+                                    vec![OutputEvent::Gap {
+                                        bytes_dropped: dropped,
+                                        resume_offset: tracker.next,
+                                    }]
+                                }
+                                "ttl-warning" => vec![OutputEvent::TtlWarning {
+                                    seconds_remaining: control
+                                        .seconds_remaining
+                                        .ok_or(SessionError::Protocol)?,
+                                    absolute: control.absolute.ok_or(SessionError::Protocol)?,
+                                }],
+                                "pong" => Vec::new(),
+                                "shutting-down" => return Err(SessionError::Replacement),
+                                _ => return Err(SessionError::Protocol),
+                            }
+                        }
+                        Message::Close(frame) => {
+                            return Err(frame
+                                .map(|f| close_error(f.code.into()))
+                                .unwrap_or(SessionError::Transport))
+                        }
+                        Message::Ping(payload) => {
+                            tokio::time::timeout(
+                                Duration::from_secs(2),
+                                socket.send(Message::Pong(payload)),
+                            )
+                            .await
+                            .map_err(|_| SessionError::Timeout)?
+                            .map_err(ws_error)?;
+                            Vec::new()
+                        }
+                        Message::Pong(_) => Vec::new(),
+                        _ => return Err(SessionError::Protocol),
+                    };
                     for event in events {
-                        shared.lock().map_err(|_|SessionError::Internal)?.push(event)?;
+                        shared.lock().map_err(|_| SessionError::Internal)?.push(event)?;
                         output_ready.notify_one();
                     }
                     tokio::task::yield_now().await;
                 }
-
             }
         }
-    }.await;
+    }
+    .await;
     if let Ok(mut q) = shared.lock() {
         q.ended = result.err();
         output_ready.notify_one();
@@ -991,7 +1091,7 @@ mod tests {
         mpsc::Receiver<Command>,
         watch::Receiver<bool>,
     ) {
-        let (commands, rx) = mpsc::channel(32);
+        let (commands, rx) = mpsc::channel(COMMAND_CHANNEL);
         let (cancel, cancel_rx) = watch::channel(false);
         (
             SessionHandle {

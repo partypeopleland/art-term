@@ -16,37 +16,6 @@ const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const USER_AGENT: &str = "art-term-updater";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Platform {
-    Android,
-    Linux,
-    Windows,
-}
-
-impl Platform {
-    pub fn required_asset_names(self, version: &ReleaseVersion) -> Vec<String> {
-        match self {
-            Self::Android => vec![
-                format!("art-term-{version}-android-arm64.apk"),
-                SHA256SUMS_NAME.to_string(),
-            ],
-            Self::Linux => vec![
-                format!("art-term-{version}-linux-x86_64.tar.gz"),
-                linux_manifest_name(version),
-                SHA256SUMS_NAME.to_string(),
-            ],
-            Self::Windows => vec![
-                format!("art-term-{version}-windows-x64-setup.exe"),
-                LATEST_JSON_NAME.to_string(),
-            ],
-        }
-    }
-}
-
-pub fn linux_manifest_name(version: &ReleaseVersion) -> String {
-    format!("art-term-{version}-linux-x86_64.manifest.json")
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub struct ReleaseVersion {
     pub major: u64,
@@ -80,17 +49,15 @@ impl fmt::Display for ReleaseVersion {
 }
 
 fn version_part(part: Option<&str>, label: &str, input: &str) -> Result<u64, ReleaseError> {
-    let part = part.ok_or_else(|| {
-        ReleaseError::InvalidVersion(format!("missing {label} in {input}"))
-    })?;
+    let part =
+        part.ok_or_else(|| ReleaseError::InvalidVersion(format!("missing {label} in {input}")))?;
     if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
         return Err(ReleaseError::InvalidVersion(format!(
             "invalid {label} in {input}"
         )));
     }
-    part.parse::<u64>().map_err(|_| {
-        ReleaseError::InvalidVersion(format!("invalid {label} in {input}"))
-    })
+    part.parse::<u64>()
+        .map_err(|_| ReleaseError::InvalidVersion(format!("invalid {label} in {input}")))
 }
 
 #[derive(Clone, Debug)]
@@ -215,10 +182,12 @@ impl ReleaseClient {
         LatestRelease::from_github(body)
     }
 
+    /// `required_assets` names the release assets this build must find; the
+    /// caller owns platform-specific asset naming.
     pub async fn check_for_update(
         &self,
-        platform: Platform,
         current_version: &str,
+        required_assets: impl FnOnce(&ReleaseVersion) -> Vec<String>,
     ) -> Result<UpdateStatus, ReleaseError> {
         let current = ReleaseVersion::parse(current_version)?;
         let release = self.latest_release().await?;
@@ -229,7 +198,7 @@ impl ReleaseClient {
             }),
             Ordering::Greater => {
                 let mut assets = Vec::new();
-                for name in platform.required_asset_names(&release.version) {
+                for name in required_assets(&release.version) {
                     let asset = release
                         .asset(&name)
                         .ok_or_else(|| ReleaseError::MissingAsset(name.clone()))?;
@@ -261,10 +230,6 @@ impl ReleaseClient {
         let text = String::from_utf8(bytes)
             .map_err(|error| ReleaseError::Decode(format!("SHA256SUMS is not UTF-8: {error}")))?;
         parse_sha256_sums(&text)
-    }
-
-    pub async fn download_asset(&self, asset: &ReleaseAsset, dest: &Path) -> Result<(), ReleaseError> {
-        self.download_to_path(asset, dest).await
     }
 
     pub async fn download_verified_asset(
@@ -317,14 +282,6 @@ impl ReleaseClient {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
-    }
-
-    async fn download_to_path(&self, asset: &ReleaseAsset, dest: &Path) -> Result<(), ReleaseError> {
-        let staging = staging_dir(dest).await?;
-        let tmp = staging.path().join("asset");
-        self.download_raw(asset, &tmp).await?;
-        tokio::fs::rename(&tmp, dest).await?;
-        Ok(())
     }
 
     async fn download_raw(&self, asset: &ReleaseAsset, dest: &Path) -> Result<(), ReleaseError> {
@@ -431,10 +388,12 @@ fn valid_download_url(raw: &str) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
-        && url.path().starts_with("/partypeopleland/art-term/releases/download/")
+        && url
+            .path()
+            .starts_with("/partypeopleland/art-term/releases/download/")
 }
 
-pub fn parse_sha256_sums(text: &str) -> Result<HashMap<String, String>, ReleaseError> {
+fn parse_sha256_sums(text: &str) -> Result<HashMap<String, String>, ReleaseError> {
     let mut sums = HashMap::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim_end();
@@ -499,19 +458,6 @@ pub async fn sha256_file(path: &Path) -> Result<String, ReleaseError> {
     Ok(hex(&hasher.finalize()))
 }
 
-pub async fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<(), ReleaseError> {
-    let expected = normalize_hex(expected_sha256).ok_or_else(|| {
-        ReleaseError::InvalidChecksum(
-            "expected SHA-256 must be 64 hexadecimal characters".to_string(),
-        )
-    })?;
-    let actual = sha256_file(path).await?;
-    if actual != expected {
-        return Err(ReleaseError::ChecksumMismatch { expected, actual });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,33 +480,8 @@ mod tests {
     #[test]
     fn orders_versions_numerically() {
         assert!(ReleaseVersion::parse("0.1.10").unwrap() > ReleaseVersion::parse("0.1.9").unwrap());
-        assert!(ReleaseVersion::parse("1.0.0").unwrap() > ReleaseVersion::parse("0.99.99").unwrap());
-    }
-
-    #[test]
-    fn names_platform_assets() {
-        let version = ReleaseVersion::parse("0.1.38").unwrap();
-        assert_eq!(
-            Platform::Android.required_asset_names(&version),
-            vec![
-                "art-term-0.1.38-android-arm64.apk".to_string(),
-                "SHA256SUMS.txt".to_string()
-            ]
-        );
-        assert_eq!(
-            Platform::Linux.required_asset_names(&version),
-            vec![
-                "art-term-0.1.38-linux-x86_64.tar.gz".to_string(),
-                "art-term-0.1.38-linux-x86_64.manifest.json".to_string(),
-                "SHA256SUMS.txt".to_string()
-            ]
-        );
-        assert_eq!(
-            Platform::Windows.required_asset_names(&version),
-            vec![
-                "art-term-0.1.38-windows-x64-setup.exe".to_string(),
-                "latest.json".to_string()
-            ]
+        assert!(
+            ReleaseVersion::parse("1.0.0").unwrap() > ReleaseVersion::parse("0.99.99").unwrap()
         );
     }
 

@@ -331,11 +331,9 @@ pub async fn gui_transfer_export(
             if !input.include_credentials && !password.is_empty() {
                 return Err(ApiError::Protocol);
             }
-            let payload = hosts.store()?.export_snapshot(
-                &input.selected,
-                input.include_credentials,
-                hosts.connections.as_ref(),
-            )?;
+            let payload = hosts
+                .store()?
+                .export_snapshot(&input.selected, input.include_credentials)?;
             // All plaintext owners are dropped by encode before opening the system picker.
             let bytes = transfer::encode(
                 payload,

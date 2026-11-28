@@ -1,7 +1,18 @@
 //! Standalone encrypted desktop catalog. Host-only operations keep the opaque
 //! desktop extension byte-for-value, including data from a newer app version.
-use super::*;
-use crate::instance_mcp::{DesktopProfile, DesktopSnapshot};
+use super::{
+    check_path, encode, read_source, validate_name, validate_records, Document, HostStore, Record,
+    DOC_SCHEMA_DESKTOPS, DOC_SCHEMA_HOSTS, MAX_FILE,
+};
+use crate::{
+    instance_mcp::{DesktopProfile, DesktopSnapshot},
+    openab::{
+        api::ApiError,
+        secret::{CredentialContext, Secret},
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +65,7 @@ impl HostStore {
         if value
             .get("schema_version")
             .and_then(toml::Value::as_integer)
-            != Some(6)
+            != Some(i64::from(DOC_SCHEMA_DESKTOPS))
         {
             return Err(ApiError::Protocol);
         }
@@ -187,7 +198,11 @@ impl HostStore {
                 .map_err(|_| ApiError::Protocol)?,
         )
         .map_err(|_| ApiError::Protocol)?;
-        document.schema_version = if desktops.is_empty() { 5 } else { 6 };
+        document.schema_version = if desktops.is_empty() {
+            DOC_SCHEMA_HOSTS
+        } else {
+            DOC_SCHEMA_DESKTOPS
+        };
         document.desktops = if desktops.is_empty() {
             None
         } else {

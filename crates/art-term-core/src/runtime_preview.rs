@@ -1,26 +1,15 @@
 //! Exact origin native Runtime desktop mapping; no fallback transport.
-use crate::connections::Connections;
+use crate::connections::{ConnectionMetadata, Connections, DesktopTransport};
 
 /// Frozen preview route for one runtime origin — resolved once at
 /// target/session issuance. A later catalog or profile change can
-/// never rebind a live session's preview to a different route.
-#[derive(Clone, Debug)]
-pub enum DesktopRoute {
-    /// Native `desktop_transport = "runtime-mcp"`: the runtime Host's
-    /// own authenticated admin API serves status and screenshots for
-    /// the live session binding. No SSH endpoint is ever consulted on
-    /// this route — there is deliberately no SSH fallback.
-    Native,
-}
-
-/// Resolved runtime → desktop binding snapshot. Frozen at issue/open
-/// time so a later catalog or profile change can never rebind a live
-/// session's preview.
-#[derive(Clone, Debug)]
-pub struct RuntimeMapping {
-    /// Frozen capability, independent of Host/Agent classification.
-    pub route: Option<DesktopRoute>,
-}
+/// never rebind a live session's preview to a different route. `Some`
+/// means the only supported route — the runtime Host's own
+/// authenticated `runtime-mcp` admin API — is bound; `None` means this
+/// origin can never offer desktop preview. There is deliberately no
+/// SSH fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeMapping;
 
 /// One effective metadata policy for classification and frozen capabilities.
 /// Persisted metadata wins; catalog fallback requires the exact canonical origin.
@@ -38,19 +27,17 @@ pub fn resolve_metadata<'a>(
         })
         .unwrap_or_default()
 }
-pub fn mapping_from_metadata(metadata: &crate::connections::ConnectionMetadata) -> RuntimeMapping {
-    RuntimeMapping {
-        route: metadata
-            .desktop_transport
-            .as_deref()
-            .filter(|v| *v == "runtime-mcp")
-            .map(|_| DesktopRoute::Native),
-    }
+pub fn mapping_from_metadata(metadata: &ConnectionMetadata) -> Option<RuntimeMapping> {
+    matches!(
+        metadata.desktop_transport,
+        Some(DesktopTransport::RuntimeMcp)
+    )
+    .then_some(RuntimeMapping)
 }
 pub fn mapping_for(connections: &Connections, canonical_origin: &str) -> Option<RuntimeMapping> {
-    connections.connection(canonical_origin).map(|_| {
-        mapping_from_metadata(&resolve_metadata(None, Some(connections), canonical_origin))
-    })
+    connections
+        .connection(canonical_origin)
+        .and_then(|c| mapping_from_metadata(&c.metadata))
 }
 
 #[cfg(test)]
@@ -62,20 +49,17 @@ mod tests {
         crate::connections::parse(CONTRACT).unwrap()
     }
 
-    /// Endpoint `runtime_origin` migrates to the Native route; the
-    /// declared native agent maps Native; everything else is denied —
+    /// Endpoint `runtime_origin` migrates to the native route; the
+    /// declared native agent maps native; everything else is denied —
     /// capability never depends on the Computer/Agent classification.
     #[test]
     fn exact_origin_maps_and_everything_else_is_denied() {
         let endpoint = crate::connections::parse(ENDPOINT_CONTRACT).unwrap();
-        let mapped = mapping_for(&endpoint, "https://runtime.nuc.example.invalid/").unwrap();
-        assert!(matches!(mapped.route, Some(DesktopRoute::Native)));
+        assert!(mapping_for(&endpoint, "https://runtime.nuc.example.invalid/").is_some());
 
         let connections = contract();
-        let hana = mapping_for(&connections, "https://runtime.hana.example.invalid/").unwrap();
-        assert!(hana.route.is_none());
-        let nuc = mapping_for(&connections, "https://runtime.nuc.example.invalid/").unwrap();
-        assert!(matches!(nuc.route, Some(DesktopRoute::Native)));
+        assert!(mapping_for(&connections, "https://runtime.hana.example.invalid/").is_none());
+        assert!(mapping_for(&connections, "https://runtime.nuc.example.invalid/").is_some());
 
         for denied in [
             "",
@@ -92,7 +76,7 @@ mod tests {
         }
     }
 
-    /// An agent `desktop_endpoint` migrates to the Native route without the
+    /// An agent `desktop_endpoint` migrates to the native route without the
     /// origin being an endpoint `runtime_origin` — NUC-style computers
     /// need no Agent label.
     #[test]
@@ -104,8 +88,7 @@ mod tests {
                 .replace("runtime_origin = \"https://runtime.nuc.example.invalid/\"\n", "")
         );
         let parsed = crate::connections::parse(&source).unwrap();
-        let mapped = mapping_for(&parsed, "https://other.example.invalid/").unwrap();
-        assert!(matches!(mapped.route, Some(DesktopRoute::Native)));
+        assert!(mapping_for(&parsed, "https://other.example.invalid/").is_some());
         assert!(mapping_for(&parsed, "https://runtime.nuc.example.invalid/").is_none());
     }
 

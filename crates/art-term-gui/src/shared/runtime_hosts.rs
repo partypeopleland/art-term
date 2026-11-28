@@ -457,11 +457,13 @@ mod tests {
     }
     #[test]
     fn category_update_preserves_local_and_exact_origin_catalog_capabilities() {
-        use art_term_core::connections::{Category, CodingCli, Connection, ConnectionMetadata};
+        use art_term_core::connections::{
+            Category, CodingCli, Connection, ConnectionMetadata, DesktopTransport,
+        };
         let capabilities = ConnectionMetadata {
             display_name: None,
             category: Category::Agent,
-            desktop_transport: Some("runtime-mcp".into()),
+            desktop_transport: Some(DesktopTransport::RuntimeMcp),
             coding_cli: Some(CodingCli {
                 id: "assistant".into(),
                 name: "Assistant".into(),
@@ -546,7 +548,7 @@ mod tests {
             &profile.base_url,
         );
         let mapping = art_term_core::runtime_preview::mapping_from_metadata(&metadata);
-        assert!(mapping.route.is_some());
+        assert!(mapping.is_some());
         assert!(serde_json::to_value(dto)
             .unwrap()
             .get("codingCli")

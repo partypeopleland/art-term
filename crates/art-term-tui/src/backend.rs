@@ -702,7 +702,7 @@ impl Backend {
                 id: p.id,
                 expected_revision: p.revision,
             }));
-            let payload = store.export_snapshot(&selected, true, None)?;
+            let payload = store.export_snapshot(&selected, true)?;
             let bytes = Zeroizing::new(transfer::encode(payload, Some(password))?);
             let parent = path
                 .parent()
@@ -809,7 +809,7 @@ mod tests {
             art_term_core::connections::Category::Agent
         );
         let mut metadata = before.profile.metadata.clone().unwrap();
-        metadata.desktop_transport = Some("runtime-mcp".into());
+        metadata.desktop_transport = Some(art_term_core::connections::DesktopTransport::RuntimeMcp);
         let configured = backend
             .inner
             .store

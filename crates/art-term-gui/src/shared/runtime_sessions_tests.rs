@@ -143,7 +143,7 @@ impl RuntimePreview for FakePreview {
     }
 }
 /// Lifecycle route-seam fixture. Enrollment tests must install a real live handle.
-fn fake_connection(sessions: &RuntimeSessions, route: Option<DesktopRoute>) -> String {
+fn fake_connection(sessions: &RuntimeSessions, route: Option<RuntimeMapping>) -> String {
     let id = sessions.id("session");
     let (cancel, _) = watch::channel(false);
     sessions.sessions.lock().unwrap().insert(
@@ -269,11 +269,8 @@ fn replacement_invalidates_old_target_and_missing_sessions_are_pruned() {
 #[test]
 fn mapped_issue_freezes_desktop_binding_and_unmapped_denies() {
     let sessions = RuntimeSessions::default();
-    let mapping = RuntimeMapping {
-        route: Some(DesktopRoute::Native),
-    };
     let dto = sessions
-        .issue(binding(), None, false, Some(mapping))
+        .issue(binding(), None, false, Some(RuntimeMapping))
         .unwrap();
     assert!(dto.desktop_available);
     // A re-issue with NO mapping keeps the frozen binding.
@@ -295,15 +292,8 @@ async fn unmapped_session_desktop_and_screenshot_are_denied() {
 }
 #[tokio::test]
 async fn mapped_session_enable_then_close_fences_late_calls() {
-    mapped_session_enable_then_close_fences_late_calls_route(DesktopRoute::Native).await;
-}
-#[tokio::test]
-async fn mapped_session_enable_then_close_fences_late_calls_native() {
-    mapped_session_enable_then_close_fences_late_calls_route(DesktopRoute::Native).await;
-}
-async fn mapped_session_enable_then_close_fences_late_calls_route(route: DesktopRoute) {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, Some(route.clone()));
+    let id = fake_connection(&sessions, Some(RuntimeMapping));
     let preview = FakePreview;
     let hosts = fake_hosts();
     let state = sessions.desktop(&hosts, &id, true, &preview).await.unwrap();
@@ -320,15 +310,8 @@ async fn mapped_session_enable_then_close_fences_late_calls_route(route: Desktop
 }
 #[tokio::test]
 async fn disable_is_local_only_and_screenshot_requires_enabled() {
-    disable_is_local_only_and_screenshot_requires_enabled_route(DesktopRoute::Native).await;
-}
-#[tokio::test]
-async fn disable_is_local_only_and_screenshot_requires_enabled_native() {
-    disable_is_local_only_and_screenshot_requires_enabled_route(DesktopRoute::Native).await;
-}
-async fn disable_is_local_only_and_screenshot_requires_enabled_route(route: DesktopRoute) {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, Some(route.clone()));
+    let id = fake_connection(&sessions, Some(RuntimeMapping));
     let preview = FakePreview;
     let hosts = fake_hosts();
     assert!(sessions.screenshot(&hosts, &id, &preview).await.is_err());
@@ -344,7 +327,7 @@ async fn disable_is_local_only_and_screenshot_requires_enabled_route(route: Desk
 #[tokio::test]
 async fn native_route_fails_closed_without_endpoint_fallback() {
     let sessions = RuntimeSessions::default();
-    let id = fake_connection(&sessions, Some(DesktopRoute::Native));
+    let id = fake_connection(&sessions, Some(RuntimeMapping));
     let preview = GuardedPreview;
     let hosts = fake_hosts();
     // The native route binds to the live handle + HostStore only —
@@ -402,16 +385,9 @@ impl RuntimePreview for DelayedPreview {
 }
 #[tokio::test]
 async fn in_flight_screenshot_is_discarded_after_disable_or_close() {
-    in_flight_screenshot_is_discarded_after_disable_or_close_route(DesktopRoute::Native).await;
-}
-#[tokio::test]
-async fn in_flight_screenshot_is_discarded_after_disable_or_close_native() {
-    in_flight_screenshot_is_discarded_after_disable_or_close_route(DesktopRoute::Native).await;
-}
-async fn in_flight_screenshot_is_discarded_after_disable_or_close_route(route: DesktopRoute) {
     for close in [false, true] {
         let sessions = Arc::new(RuntimeSessions::default());
-        let id = fake_connection(&sessions, Some(route.clone()));
+        let id = fake_connection(&sessions, Some(RuntimeMapping));
         let preview = Arc::new(DelayedPreview {
             started: tokio::sync::Notify::new(),
             resume: tokio::sync::Notify::new(),
@@ -449,25 +425,23 @@ async fn shutdown_releases_all_targets() {
     assert!(sessions.targets.lock().unwrap().is_empty());
 }
 #[tokio::test]
-async fn both_production_routes_reject_absent_handle_before_io() {
-    for route in [DesktopRoute::Native] {
-        let sessions = RuntimeSessions::default();
-        let id = fake_connection(&sessions, Some(route));
-        let hosts = fake_hosts();
-        assert!(sessions
-            .desktop(&hosts, &id, true, &GuardedPreview)
-            .await
-            .is_err());
-        sessions
-            .connection(&id)
-            .unwrap()
-            .desktop_enabled
-            .store(true, Ordering::SeqCst);
-        assert!(sessions
-            .screenshot(&hosts, &id, &GuardedPreview)
-            .await
-            .is_err());
-    }
+async fn mapped_session_rejects_absent_handle_before_io() {
+    let sessions = RuntimeSessions::default();
+    let id = fake_connection(&sessions, Some(RuntimeMapping));
+    let hosts = fake_hosts();
+    assert!(sessions
+        .desktop(&hosts, &id, true, &GuardedPreview)
+        .await
+        .is_err());
+    sessions
+        .connection(&id)
+        .unwrap()
+        .desktop_enabled
+        .store(true, Ordering::SeqCst);
+    assert!(sessions
+        .screenshot(&hosts, &id, &GuardedPreview)
+        .await
+        .is_err());
 }
 #[test]
 fn production_binding_verifier_rejects_revision_identity_and_generation_drift() {
@@ -541,7 +515,7 @@ impl RuntimePreview for RouteCounters {
 async fn native_errors_never_call_endpoint_provider() {
     let sessions = RuntimeSessions::default();
     let hosts = fake_hosts();
-    let id = fake_connection(&sessions, Some(DesktopRoute::Native));
+    let id = fake_connection(&sessions, Some(RuntimeMapping));
     let preview = RouteCounters {
         native: AtomicU64::new(0),
         endpoint: AtomicU64::new(0),
@@ -557,34 +531,12 @@ async fn native_errors_never_call_endpoint_provider() {
     assert_eq!(preview.endpoint.load(Ordering::SeqCst), 0);
 }
 #[test]
-fn both_route_snapshots_survive_reissue_with_a_different_route() {
-    for route in [DesktopRoute::Native] {
-        let sessions = RuntimeSessions::default();
-        let original = format!("{route:?}");
-        let dto = sessions
-            .issue(
-                binding(),
-                None,
-                false,
-                Some(RuntimeMapping { route: Some(route) }),
-            )
-            .unwrap();
-        sessions
-            .issue(binding(), None, false, Some(RuntimeMapping { route: None }))
-            .unwrap();
-        let targets = sessions.targets.lock().unwrap();
-        assert_eq!(
-            format!(
-                "{:?}",
-                targets[&dto.id]
-                    .desktop
-                    .as_ref()
-                    .unwrap()
-                    .route
-                    .as_ref()
-                    .unwrap()
-            ),
-            original
-        );
-    }
+fn mapped_snapshot_survives_reissue_with_a_different_mapping() {
+    let sessions = RuntimeSessions::default();
+    let dto = sessions
+        .issue(binding(), None, false, Some(RuntimeMapping))
+        .unwrap();
+    sessions.issue(binding(), None, false, None).unwrap();
+    let targets = sessions.targets.lock().unwrap();
+    assert!(targets[&dto.id].desktop.is_some());
 }

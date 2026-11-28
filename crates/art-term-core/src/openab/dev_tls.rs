@@ -1,4 +1,8 @@
 //! Explicit development connections skip certificate identity checks.
+//!
+//! This verifier disables TLS certificate-identity checks globally for any
+//! client built with development mode enabled. The mechanism is slated for
+//! removal; tracked in art-term issue #57.
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime},
