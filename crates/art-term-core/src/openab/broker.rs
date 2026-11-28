@@ -40,12 +40,48 @@ pub enum BrokerCommand<'a> {
 }
 
 /// Stable per-adapter assignment identity `{id, revision, generation}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Deserialization requires the named-field object form the broker emits;
+/// serde's derived struct impl would also accept the sequence form
+/// `["id",1,2]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrokerTarget {
     pub id: String,
     pub revision: u64,
     pub generation: u64,
+}
+impl Serialize for BrokerTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Phase 2 echoed targets through `serde_json::Value` (BTreeMap), so
+        // the verify wire carried keys sorted `generation,id,revision`.
+        // Match those bytes exactly.
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("generation", &self.generation)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("revision", &self.revision)?;
+        map.end()
+    }
+}
+impl<'de> Deserialize<'de> for BrokerTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom("target must be an object"));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            id: String,
+            revision: u64,
+            generation: u64,
+        }
+        let wire: Wire = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            id: wire.id,
+            revision: wire.revision,
+            generation: wire.generation,
+        })
+    }
 }
 
 /// Validated aggregate broker reply: `ok == true`,
@@ -106,7 +142,14 @@ fn deserialize_urls<'de, D: serde::Deserializer<'de>>(
 impl BrokerStatus {
     /// Parse and boundary-validate one raw broker reply.
     pub fn parse_status(raw: &str) -> Result<Self, SessionError> {
-        let wire: WireStatus = serde_json::from_str(raw).map_err(|_| SessionError::Protocol)?;
+        // The reply must be a JSON object: serde's derived struct impl
+        // would also accept the sequence form (`[true,1,[null]]`).
+        let value: serde_json::Value =
+            serde_json::from_str(raw).map_err(|_| SessionError::Protocol)?;
+        if !value.is_object() {
+            return Err(SessionError::Protocol);
+        }
+        let wire: WireStatus = serde_json::from_value(value).map_err(|_| SessionError::Protocol)?;
         if !wire.ok || wire.targets.len() != wire.adapters {
             return Err(SessionError::Protocol);
         }
@@ -305,7 +348,32 @@ fn encode_wire(command: &BrokerCommand<'_>) -> Zeroizing<Vec<u8>> {
     struct Named {
         op: &'static str,
     }
+    let bound = match command {
+        BrokerCommand::Configure(snapshot) => {
+            // serde_json escapes each input byte to at most 6 output
+            // bytes (`\uXXXX`); the fixed JSON syntax stays far below
+            // the slack added here.
+            6 * (snapshot.profile.id.len()
+                + snapshot.profile.name.len()
+                + snapshot.profile.mcp_url.len()
+                + snapshot.token.expose().len())
+                + 512
+        }
+        BrokerCommand::Verify { expected_targets } => {
+            expected_targets
+                .iter()
+                .map(|target| 6 * target.id.len() + 160)
+                .sum::<usize>()
+                + 128
+        }
+        _ => 128,
+    };
     let mut wire = Zeroizing::new(Vec::new());
+    // Reserve the proven upper bound BEFORE any secret bytes are
+    // written: without it a mid-write realloc would abandon an
+    // allocation already holding plaintext token bytes that
+    // `Zeroizing` cannot wipe.
+    wire.reserve(bound);
     // Serializing these flat borrowed records into a Vec is infallible.
     match command {
         BrokerCommand::Configure(snapshot) => serde_json::to_writer(
@@ -388,8 +456,17 @@ async fn exchange(
     binding: &str,
     payload: &[u8],
 ) -> Result<String, SessionError> {
+    exchange_with_nonce(handle, binding, payload, &new_nonce()).await
+}
+/// `exchange` with an explicit nonce so tests can forge the framed
+/// markers deterministically.
+pub(super) async fn exchange_with_nonce(
+    handle: &SessionHandle,
+    binding: &str,
+    payload: &[u8],
+    nonce: &str,
+) -> Result<String, SessionError> {
     use base64::Engine;
-    let nonce = new_nonce();
     let command = format!("exec python3 \"$HOME/.local/share/art-term/tools/instance_bridge.py\" control --binding {binding} --nonce {nonce}\n");
     handle.write(command.as_bytes())?;
     let ready = format!("ARTTERM_TOOLS_READY:{nonce}");
@@ -432,6 +509,14 @@ async fn exchange(
                             if !sent {
                                 return Err(SessionError::Protocol);
                             }
+                            // Every RESULT line is validated as consumed:
+                            // a malformed line fails the exchange even when
+                            // a later line in the same poll carries a
+                            // well-formed reply — the retired configure
+                            // path parsed each line inline with the same
+                            // first-error semantics.
+                            serde_json::from_str::<serde_json::Value>(json)
+                                .map_err(|_| SessionError::Protocol)?;
                             answer = Some(json.to_string());
                         }
                     }
@@ -450,5 +535,54 @@ async fn exchange(
             return Err(ended);
         }
         handle.wait_output().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wire_bodies_match_the_phase2_byte_contract() {
+        let targets = [BrokerTarget {
+            id: "screen".into(),
+            revision: 3,
+            generation: 7,
+        }];
+        // Phase 2 echoed targets through `serde_json::Value` (BTreeMap), so
+        // nested keys were sorted `generation,id,revision`.
+        assert_eq!(
+            String::from_utf8(
+                encode_wire(&BrokerCommand::Verify {
+                    expected_targets: &targets
+                })
+                .to_vec()
+            )
+            .unwrap(),
+            r#"{"expected_targets":[{"generation":7,"id":"screen","revision":3}],"op":"verify"}"#
+        );
+        assert_eq!(
+            String::from_utf8(encode_wire(&BrokerCommand::Current).to_vec()).unwrap(),
+            r#"{"op":"current"}"#
+        );
+        assert_eq!(
+            String::from_utf8(encode_wire(&BrokerCommand::Clear).to_vec()).unwrap(),
+            r#"{"op":"clear"}"#
+        );
+        let snapshot = DesktopSnapshot {
+            profile: DesktopProfile {
+                id: "screen".into(),
+                revision: 3,
+                name: "Fixture".into(),
+                mcp_url: "https://fixture.example/mcp".into(),
+                token_present: true,
+            },
+            token: Secret::new("token-1".into()).unwrap(),
+        };
+        // Configure keys stay BTreeMap-sorted exactly like the retired
+        // `json!` body.
+        assert_eq!(
+            String::from_utf8(encode_wire(&BrokerCommand::Configure(&snapshot)).to_vec()).unwrap(),
+            r#"{"id":"screen","name":"Fixture","op":"configure","revision":3,"token":"token-1","url":"https://fixture.example/mcp"}"#
+        );
     }
 }

@@ -959,6 +959,89 @@ async fn ephemeral_open_pending_attach_times_out_then_awaits_bounded_delete() {
     assert!(ownership.0.lock().unwrap().is_empty());
 }
 #[tokio::test]
+async fn broker_exchange_returns_the_framed_reply_verbatim() {
+    use super::{broker, session::SessionHandle};
+    use tokio_tungstenite::tungstenite::Message;
+    let identity = tls_identity("127.0.0.1", false);
+    let ca = identity.ca_der.clone();
+    let nonce = "f".repeat(32);
+    let reply = r#"{"ok":true,"adapters":1,"targets":[null],"urls":[null]}"#;
+    let output = format!("ARTTERM_TOOLS_READY:{nonce}\nARTTERM_TOOLS_RESULT:{nonce}:{reply}\n");
+    let (origin, server) = wss_fixture(
+        identity,
+        vec![wss_notice(0), Message::Binary(output.into_bytes())],
+        0,
+    )
+    .await;
+    let handle = SessionHandle::tls_fixture_attach(tls_snapshot(origin), wss_grant(), 0, 1, &ca)
+        .await
+        .unwrap();
+    handle.preview_flow();
+    let raw = broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce)
+        .await
+        .unwrap();
+    assert_eq!(raw, reply);
+    handle.shutdown().await;
+    server.await.unwrap();
+}
+#[tokio::test]
+async fn broker_exchange_rejects_malformed_result_before_a_valid_one() {
+    use super::{broker, session::SessionError, session::SessionHandle};
+    use tokio_tungstenite::tungstenite::Message;
+    let identity = tls_identity("127.0.0.1", false);
+    let ca = identity.ca_der.clone();
+    let nonce = "e".repeat(32);
+    let valid = r#"{"ok":true,"adapters":1,"targets":[null],"urls":[null]}"#;
+    // Same poll: a malformed RESULT followed by a valid RESULT must fail —
+    // every line is validated as consumed, not just the last one.
+    let same_poll = format!(
+        "ARTTERM_TOOLS_READY:{nonce}\nARTTERM_TOOLS_RESULT:{nonce}:not-json\nARTTERM_TOOLS_RESULT:{nonce}:{valid}\n"
+    );
+    let (origin, server) = wss_fixture(
+        identity,
+        vec![wss_notice(0), Message::Binary(same_poll.into_bytes())],
+        0,
+    )
+    .await;
+    let handle = SessionHandle::tls_fixture_attach(tls_snapshot(origin), wss_grant(), 0, 1, &ca)
+        .await
+        .unwrap();
+    handle.preview_flow();
+    assert!(matches!(
+        broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce).await,
+        Err(SessionError::Protocol)
+    ));
+    handle.shutdown().await;
+    server.await.unwrap();
+    // Separate frames: the malformed RESULT still fails before the valid
+    // one can ever be consumed.
+    let identity = tls_identity("127.0.0.1", false);
+    let ca = identity.ca_der.clone();
+    let (origin, server) = wss_fixture(
+        identity,
+        vec![
+            wss_notice(0),
+            Message::Binary(
+                format!("ARTTERM_TOOLS_READY:{nonce}\nARTTERM_TOOLS_RESULT:{nonce}:not-json\n")
+                    .into_bytes(),
+            ),
+            Message::Binary(format!("ARTTERM_TOOLS_RESULT:{nonce}:{valid}\n").into_bytes()),
+        ],
+        0,
+    )
+    .await;
+    let handle = SessionHandle::tls_fixture_attach(tls_snapshot(origin), wss_grant(), 0, 1, &ca)
+        .await
+        .unwrap();
+    handle.preview_flow();
+    assert!(matches!(
+        broker::exchange_with_nonce(&handle, "work-shell", b"{}", &nonce).await,
+        Err(SessionError::Protocol)
+    ));
+    handle.shutdown().await;
+    server.await.unwrap();
+}
+#[tokio::test]
 async fn preview_burst_larger_than_terminal_queue_is_acknowledged_without_slow_consumer() {
     use super::session::{OutputEvent, SessionHandle};
     use tokio_tungstenite::tungstenite::Message;

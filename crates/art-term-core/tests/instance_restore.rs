@@ -237,3 +237,19 @@ fn serialized_status_preserves_modern_and_legacy_reply_shape() {
         "legacy reply gained urls: {value}"
     );
 }
+#[test]
+fn malformed_reply_shapes_are_rejected() {
+    // serde's derived struct impl accepts sequence form; the broker
+    // contract is the named-field object form only.
+    for raw in [
+        r#"[true,1,[null]]"#,
+        r#"[{"ok":true,"adapters":1,"targets":[null]}]"#,
+        r#"{"ok":true,"adapters":1,"targets":[["screen",1,2]],"urls":[null]}"#,
+        r#"{"ok":true,"adapters":1,"targets":[{"id":"screen","revision":3,"generation":7,"extra":1}]}"#,
+    ] {
+        assert!(
+            BrokerStatus::parse_status(raw).is_err(),
+            "accepted malformed reply {raw}"
+        );
+    }
+}
