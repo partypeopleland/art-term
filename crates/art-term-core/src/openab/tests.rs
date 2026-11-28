@@ -2663,27 +2663,36 @@ fn custom_catalog_name_gets_its_own_backup_and_lock() {
 
 #[test]
 fn backup_path_maps_catalog_names_without_lossy_collisions() {
-    use std::path::{Path, PathBuf};
     // backup_path = flat <stem>.pre-desktops<.ext> sibling under the
-    // canonical parent; nonexistent parents keep the literal spelling.
-    let map = |name: &str| super::profiles::backup_path(&Path::new("/d").join(name));
+    // canonical parent. A real tempdir keeps the parent canonicalizable
+    // on every platform (the `/d` spelling used before is unix-only).
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let map = |name: &str| super::profiles::backup_path(&base.join(name));
     assert_eq!(
         map("connections.toml"),
-        PathBuf::from("/d/connections.pre-desktops.toml")
+        base.join("connections.pre-desktops.toml")
     );
-    assert_eq!(
-        map("custom.toml"),
-        PathBuf::from("/d/custom.pre-desktops.toml")
-    );
-    assert_eq!(map("foo"), PathBuf::from("/d/foo.pre-desktops"));
-    // The verbatim file name keeps trailing-dot catalogs distinct.
-    assert_eq!(map("name."), PathBuf::from("/d/name.pre-desktops."));
-    assert_eq!(map("a.b."), PathBuf::from("/d/a.b.pre-desktops."));
+    assert_eq!(map("custom.toml"), base.join("custom.pre-desktops.toml"));
+    assert_eq!(map("foo"), base.join("foo.pre-desktops"));
+    // Trailing-dot catalogs: the empty extension keeps its separator on
+    // unix; Win32 normalization trims it on Windows so `name.` derives
+    // `name`'s backup — the two spellings cannot coexist there anyway.
+    #[cfg(unix)]
+    {
+        assert_eq!(map("name."), base.join("name.pre-desktops."));
+        assert_eq!(map("a.b."), base.join("a.b.pre-desktops."));
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(map("name."), base.join("name.pre-desktops"));
+        assert_eq!(map("a.b."), base.join("a.b.pre-desktops"));
+    }
     assert_eq!(
         map("archive.tar.gz"),
-        PathBuf::from("/d/archive.tar.pre-desktops.gz")
+        base.join("archive.tar.pre-desktops.gz")
     );
-    assert_eq!(map(".hidden"), PathBuf::from("/d/.hidden.pre-desktops"));
+    assert_eq!(map(".hidden"), base.join(".hidden.pre-desktops"));
 }
 
 #[cfg(unix)]
