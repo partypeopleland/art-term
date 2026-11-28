@@ -258,6 +258,24 @@ fn read_source(path: &Path) -> Result<Option<Vec<u8>>, ApiError> {
         }
     }
 }
+/// Bounded read for the just-published migration backup during
+/// rollback: at most `MAX_FILE + 1` bytes are ever allocated, and an
+/// oversized file is an error rather than a silent truncation. Used
+/// only after `created_backup` proves this attempt published it, in a
+/// private directory under the writer lock.
+fn bounded_read(path: &Path) -> Result<Vec<u8>, ApiError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| ApiError::Storage)?
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ApiError::Storage)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(ApiError::Storage);
+    }
+    Ok(bytes)
+}
 fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
     source.map(|bytes| Sha256::digest(bytes).to_vec())
@@ -265,32 +283,33 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
 /// One-time pre-desktop snapshot path derived from the catalog file
 /// name: `connections.toml` -> `connections.pre-desktops.toml`,
 /// `custom.toml` -> `custom.pre-desktops.toml`, extensionless `foo` ->
-/// `foo.pre-desktops`. Custom catalog names never share a backup.
+/// `foo.pre-desktops`, `foo.` -> `foo.pre-desktops`. Built from raw
+/// `OsStr` parts — never `to_string_lossy` — so non-UTF-8 names that
+/// differ only in replaced bytes cannot collide on one backup.
 pub(super) fn backup_path(path: &Path) -> PathBuf {
-    let name = match path.extension() {
-        Some(ext) => {
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            let ext = ext.to_string_lossy();
-            format!("{stem}.pre-desktops.{ext}")
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(".pre-desktops");
+    if let Some(ext) = path.extension() {
+        if !ext.is_empty() {
+            name.push(".");
+            name.push(ext);
         }
-        None => format!(
-            "{}.pre-desktops",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    };
+    }
     path.with_file_name(name)
 }
 
 /// Open the writer-lock sidecar without following a final-component
 /// symlink, then validate the OPEN HANDLE (fstat cannot be swapped):
-/// regular file only. On unix, loose permissions are tightened to
-/// owner-only in place — it is our own sidecar, never a secrets file.
-#[cfg(any(unix, target_os = "wasi"))]
+/// regular file, single link. On unix, loose permissions are tightened
+/// to owner-only in place — only when `nlink == 1`, so chmod can never
+/// reach a hardlinked inode shared with another name. It is our own
+/// sidecar, never a secrets file.
+#[cfg(unix)]
 fn open_lock_sidecar(path: &Path) -> Result<fs::File, ApiError> {
     use rustix::fs::{open, Mode, OFlags};
     let fd = open(
         path,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )
     .map_err(|_| ApiError::Storage)?;
@@ -300,7 +319,10 @@ fn open_lock_sidecar(path: &Path) -> Result<fs::File, ApiError> {
         return Err(ApiError::Storage);
     }
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.nlink() != 1 {
+            return Err(ApiError::Storage);
+        }
         if metadata.permissions().mode() & 0o077 != 0 {
             file.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|_| ApiError::Storage)?;
@@ -308,21 +330,33 @@ fn open_lock_sidecar(path: &Path) -> Result<fs::File, ApiError> {
     }
     Ok(file)
 }
-#[cfg(not(any(unix, target_os = "wasi")))]
+/// Portable fallback (Windows, WASI, ...): plain open plus handle
+/// metadata checks; Windows additionally opens the reparse point
+/// itself and rejects ANY reparse-point attribute so junctions and
+/// non-symlink reparse points cannot slip through.
+#[cfg(not(unix))]
 fn open_lock_sidecar(path: &Path) -> Result<fs::File, ApiError> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Open the reparse point itself so a symlinked sidecar is
-        // rejected by the metadata check instead of silently followed.
         options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
     let file = options.open(path).map_err(|_| ApiError::Storage)?;
     let metadata = file.metadata().map_err(|_| ApiError::Storage)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(ApiError::Storage);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: with OPEN_REPARSE_POINT the
+        // opened object IS the reparse point, so any such attribute
+        // means the sidecar path is not a plain file.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(ApiError::Storage);
+        }
     }
     Ok(file)
 }
@@ -625,18 +659,31 @@ impl HostStore {
             // Roll back only a snapshot THIS attempt created, and only
             // while the catalog on disk is still the pre-migration bytes
             // it captured AND the backup still holds exactly those
-            // bytes: a fingerprint change means another instance may
-            // have committed the migration and still needs the backup,
-            // and a content change means a non-cooperating writer
-            // swapped it — in both cases it must be kept.
-            let rollback = read_source(&self.path)
-                .ok()
-                .flatten()
-                .is_some_and(|current| {
-                    fingerprint(Some(&current)) == guard.fingerprint
-                        && fs::read(backup_path(&self.path)).is_ok_and(|backup| backup == current)
-                });
-            if created_backup && matches!(error, ApiError::Storage) && rollback {
+            // bytes. The predicate runs ONLY behind the created_backup +
+            // Storage gates, so an ordinary save failure never performs
+            // extra filesystem reads while holding both locks; the
+            // backup read itself is bounded to MAX_FILE+1. It follows
+            // symlinks, which is acceptable: the directory is private
+            // and the file was published by this attempt moments ago.
+            // Guarantee scope: cooperating writers hold the same flock,
+            // so a fingerprint change means another instance may have
+            // committed the migration and still needs the backup, and a
+            // content change means a non-cooperating writer swapped it —
+            // both are kept. `remove_file` cannot be made atomic against
+            // a hostile local writer; that is accepted for a private
+            // directory.
+            let mut rollback = false;
+            if created_backup && matches!(error, ApiError::Storage) {
+                rollback = read_source(&self.path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|current| {
+                        fingerprint(Some(&current)) == guard.fingerprint
+                            && bounded_read(&backup_path(&self.path))
+                                .is_ok_and(|backup| backup == current)
+                    });
+            }
+            if rollback {
                 let _ = fs::remove_file(backup_path(&self.path));
             }
             return Err(error);

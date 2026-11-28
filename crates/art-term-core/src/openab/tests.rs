@@ -2606,13 +2606,18 @@ fn remigration_after_removing_all_desktops_keeps_the_original_backup() {
         )
         .unwrap();
     let original = std::fs::read(&backup).unwrap();
-    // Removing the last desktop returns the catalog to schema 5 with
-    // new bytes; re-adding a desktop re-triggers the migration, but the
-    // ORIGINAL pre-desktop snapshot must survive untouched.
+    // Removing the last desktop returns the catalog to schema 5, then
+    // an unrelated host-side change moves the catalog bytes forward —
+    // the backup must still hold the ORIGINAL pre-desktop snapshot.
     store.delete_desktop(&desktop.id, desktop.revision).unwrap();
+    store.set_development_mode(true).unwrap();
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("schema_version = 6"));
+    assert_ne!(
+        std::fs::read(&backup).unwrap(),
+        std::fs::read(&path).unwrap()
+    );
     store
         .save_desktop(
             None,
@@ -2654,6 +2659,77 @@ fn custom_catalog_name_gets_its_own_backup_and_lock() {
 }
 
 #[test]
+fn backup_path_maps_catalog_names_without_lossy_collisions() {
+    use std::path::{Path, PathBuf};
+    let map = |name: &str| super::profiles::backup_path(&Path::new("/d").join(name));
+    assert_eq!(
+        map("connections.toml"),
+        PathBuf::from("/d/connections.pre-desktops.toml")
+    );
+    assert_eq!(
+        map("custom.toml"),
+        PathBuf::from("/d/custom.pre-desktops.toml")
+    );
+    assert_eq!(map("foo"), PathBuf::from("/d/foo.pre-desktops"));
+    assert_eq!(map("name."), PathBuf::from("/d/name.pre-desktops"));
+    assert_eq!(
+        map("archive.tar.gz"),
+        PathBuf::from("/d/archive.tar.pre-desktops.gz")
+    );
+    assert_eq!(map(".hidden"), PathBuf::from("/d/.hidden.pre-desktops"));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_catalog_name_gets_a_distinct_backup() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    // Two names that `to_string_lossy` would collapse onto the same
+    // replacement bytes must still produce different backups.
+    let first = dir.path().join(std::ffi::OsStr::from_bytes(b"a\xff.toml"));
+    let second = dir.path().join(std::ffi::OsStr::from_bytes(b"a\xfe.toml"));
+    let store = HostStore::load(first, Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    let backup = dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"a\xff.pre-desktops.toml"));
+    assert!(backup.exists());
+    assert!(!dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"a\xfe.pre-desktops.toml"))
+        .exists());
+    // A second catalog whose lossy rendering collides must not share it.
+    let other = HostStore::load(second, Arc::new(FixtureCipher)).unwrap();
+    other
+        .add("Host".into(), "https://other.test".into(), secret())
+        .unwrap();
+    other
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    assert!(dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"a\xfe.pre-desktops.toml"))
+        .exists());
+}
+
+#[test]
 fn writer_lock_serializes_concurrent_saves() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
@@ -2671,18 +2747,29 @@ fn writer_lock_serializes_concurrent_saves() {
         .open(&lock_path)
         .unwrap();
     blocker.lock().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
     let worker = store.clone();
     let handle = std::thread::spawn(move || {
+        // Signal immediately before entering `save`; the worker then
+        // blocks inside `writer_lock` until the blocker releases.
+        let _ = ready_tx.send(());
         let result = worker.add("Blocked".into(), "https://blocked.test".into(), secret());
-        let _ = tx.send(result.is_ok());
+        let _ = done_tx.send(result.is_ok());
     });
-    // While the blocker holds the lock the worker cannot finish; give
-    // it a scheduling window, then prove it is still waiting.
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(rx.try_recv().is_err());
+    // Wait until the worker is inside (or about to enter) `save`, then
+    // prove it cannot complete while the raw flock is held — `done`
+    // stays unsent no matter how the scheduler interleaves.
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(done_rx
+        .recv_timeout(std::time::Duration::from_millis(300))
+        .is_err());
     blocker.unlock().unwrap();
-    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    assert!(done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap());
     handle.join().unwrap();
     assert!(std::fs::read_to_string(&path)
         .unwrap()

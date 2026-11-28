@@ -30,7 +30,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 version = "1.8"
 features = ["derive"]
 
-[target.'cfg(any(unix, target_os = "wasi"))'.dependencies.rustix]
+[target.'cfg(unix)'.dependencies.rustix]
 version = "1.1.4"
 features = ["fs"]
 
