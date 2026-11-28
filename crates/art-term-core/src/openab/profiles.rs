@@ -280,57 +280,40 @@ fn fingerprint(source: Option<&[u8]>) -> Option<Vec<u8>> {
     use sha2::{Digest, Sha256};
     source.map(|bytes| Sha256::digest(bytes).to_vec())
 }
-/// Derived sidecar path for `path` with `marker` inserted before the
-/// final extension, built from raw `OsStr` parts — never
-/// `to_string_lossy` — so non-UTF-8 names that differ only in replaced
-/// bytes cannot collide. Because the extension never contains a dot and
-/// the two markers differ, a backup name can never equal a lock name
-/// for any pair of catalogs.
-///
-/// NAME_MAX fallback: when stem + marker + extension would exceed 255
-/// bytes, the name becomes `<marker>-<16 hex of SHA-256(file_name)>.toml`
-/// — bounded, unique per catalog name, and still marker-distinct.
-fn derived_name(path: &Path, marker: &str) -> PathBuf {
-    const MAX_NAME: usize = 255;
-    let mut name = path.file_stem().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(marker);
-    if let Some(ext) = path.extension() {
-        name.push(".");
-        name.push(ext);
+/// Canonical identity for sidecar derivation: resolves the catalog's
+/// real parent directory and on-disk file name so alias spellings —
+/// case differences on case-insensitive filesystems, `foo` vs `foo.`
+/// normalization on Windows — converge on ONE lock directory whenever
+/// the file exists. When the catalog does not exist yet, the
+/// canonicalized parent is joined with the literal file name; the
+/// first successful save then makes later `canonicalize` calls
+/// converge. Residual micro-race: two stores creating the same catalog
+/// under different alias spellings before either file exists derive
+/// different lock dirs — `ensure_source`'s fingerprint check still
+/// guards the catalog content itself.
+fn catalog_identity(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
     }
-    if name.len() <= MAX_NAME {
-        return path.with_file_name(name);
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)
+            .map(|dir| dir.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
     }
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(path.file_name().unwrap_or_default().as_encoded_bytes());
-    let hash = digest[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    path.with_file_name(format!("{marker}-{hash}.toml"))
 }
-/// One-time pre-desktop snapshot path: `connections.toml` ->
-/// `connections.pre-desktops.toml`, `custom.toml` ->
-/// `custom.pre-desktops.toml`, extensionless `foo` ->
-/// `foo.pre-desktops`, `foo.` -> `foo.pre-desktops.` (the empty
-/// extension keeps its separator so the two never collide).
-pub(super) fn backup_path(path: &Path) -> PathBuf {
-    derived_name(path, "pre-desktops")
-}
-/// Writer-lock directory name: the catalog's full file name verbatim
-/// plus `.art-term-lock` (`connections.toml` ->
+/// Per-catalog sidecar directory name from a (canonical) file name:
+/// the name verbatim plus `.art-term-lock` (`connections.toml` ->
 /// `connections.toml.art-term-lock/`). A directory path cannot be
 /// atomically replaced by a catalog file save the way a flat sidecar
-/// file could, so no catalog filename can impersonate the lock.
-/// Overlong names fall back to `<truncated>-<sha256-16>.art-term-lock`;
-/// the hash keeps distinct names distinct even when the lossy prefix
-/// merges (only reachable past NAME_MAX, where case-insensitive-
-/// filesystem edge cases are acceptable).
-fn lock_dir_name(path: &Path) -> std::ffi::OsString {
+/// file could, so no catalog filename can impersonate the lock — and
+/// `check_path` reserves the `.art-term-lock` suffix for catalog
+/// paths entirely. Overlong names fall back to
+/// `<truncated>-<sha256-16>.art-term-lock`; the hash is computed on
+/// the canonical file name so aliases still converge.
+fn lock_dir_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
     const MAX_NAME: usize = 255;
     const SUFFIX: &str = ".art-term-lock";
-    let file_name = path.file_name().unwrap_or_default();
     let mut name = file_name.to_os_string();
     name.push(SUFFIX);
     if name.len() <= MAX_NAME {
@@ -353,16 +336,45 @@ fn lock_dir_name(path: &Path) -> std::ffi::OsString {
     }
     std::ffi::OsString::from(format!("{}-{hash}{SUFFIX}", &lossy[..end]))
 }
+/// `<canonical-parent>/<file-name>.art-term-lock` — every sidecar for
+/// a catalog lives inside this one reserved directory.
 fn lock_dir_path(path: &Path) -> PathBuf {
-    path.with_file_name(lock_dir_name(path))
+    let identity = catalog_identity(path);
+    let name = lock_dir_name(identity.file_name().unwrap_or_default());
+    match identity.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+/// One-time pre-desktop snapshot path INSIDE the per-catalog lock
+/// directory: `<file-name>.art-term-lock/backup`. Keeping every
+/// sidecar under the reserved directory makes flat-name collisions
+/// between arbitrary catalog filenames structurally impossible; the
+/// `.art-term-lock` suffix is rejected for catalog paths by
+/// `check_path`, so nothing else can occupy these names.
+pub(super) fn backup_path(path: &Path) -> PathBuf {
+    lock_dir_path(path).join("backup")
 }
 /// Create (or validate) the per-catalog lock directory: it must be a
-/// real directory — `create_dir` refuses to touch anything else, and a
+/// real directory — creation refuses to touch anything else, and a
 /// regular file squatting on the reserved name is a loud `Storage`
 /// error rather than silent replacement. The parent already exists
 /// (the catalog lives beside it), so no intermediates are created.
-/// Unix permissions are tightened to owner-only.
+/// On unix the directory is created with mode 0700 up front so it is
+/// never visible with loose permissions; a pre-existing directory with
+/// loose permissions is tightened in place (it is our reserved
+/// namespace, never a secrets file).
 fn ensure_lock_dir(dir: &Path) -> Result<(), ApiError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(ApiError::Storage),
+        }
+    }
+    #[cfg(not(unix))]
     match fs::create_dir(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -371,6 +383,16 @@ fn ensure_lock_dir(dir: &Path) -> Result<(), ApiError> {
     let metadata = fs::symlink_metadata(dir).map_err(|_| ApiError::Storage)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(ApiError::Storage);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: symlink_metadata does not follow
+        // the final component, so ANY reparse point — junctions and
+        // non-directory ones included — is rejected outright.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(ApiError::Storage);
+        }
     }
     #[cfg(unix)]
     {
@@ -454,6 +476,19 @@ fn context(profile: &HostProfile) -> CredentialContext {
     }
 }
 fn check_path(path: &Path) -> Result<(), ApiError> {
+    // Catalog paths may not live inside the reserved per-catalog
+    // sidecar namespace: any component ending `.art-term-lock` is our
+    // lock directory, and files beneath it (including one literally
+    // named `lock`) are sidecars, never catalogs. The suffix is also
+    // reserved for catalog file names themselves so a catalog can
+    // never squat on another catalog's lock directory name.
+    if path.components().any(|c| {
+        c.as_os_str()
+            .as_encoded_bytes()
+            .ends_with(b".art-term-lock")
+    }) {
+        return Err(ApiError::Protocol);
+    }
     // Reject symlinks at every existing ancestor and final component.
     for part in path.ancestors() {
         match fs::symlink_metadata(part) {

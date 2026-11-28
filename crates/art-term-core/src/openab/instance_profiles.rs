@@ -210,12 +210,13 @@ impl HostStore {
     /// external edit aborts before the backup is written. First writer
     /// wins: an existing backup is never overwritten, republished, or
     /// deleted — after validation it stays untouched even when it holds
-    /// older bytes than the current catalog. Documented limitation: a
-    /// user catalog file literally at the backup path is treated as
-    /// the pre-existing backup (first writer wins). Returns whether
-    /// THIS call created the file, so `save` can roll it back when the
-    /// catalog persist fails — the backup may only exist for a catalog
-    /// that actually migrated.
+    /// older bytes than the current catalog. The snapshot lives inside
+    /// the reserved `<file-name>.art-term-lock/` directory, which
+    /// `check_path` refuses as a catalog location, so no user catalog
+    /// can occupy or impersonate it. Returns whether THIS call created
+    /// the file, so `save` can roll it back when the catalog persist
+    /// fails — the backup may only exist for a catalog that actually
+    /// migrated.
     pub(super) fn backup_before_desktops(
         &self,
         expected: &Option<Vec<u8>>,
@@ -252,11 +253,13 @@ impl HostStore {
             Err(_) => Err(ApiError::Storage),
         }
     }
-    /// Stage the pre-desktop snapshot in a sibling temp file (write +
-    /// fsync, owner-only perms); publishing is the caller's choice of
-    /// atomic no-clobber publish.
+    /// Stage the pre-desktop snapshot in a temp file inside the
+    /// per-catalog lock directory (write + fsync, owner-only perms);
+    /// publishing is the caller's choice of atomic no-clobber publish.
+    /// The lock directory already exists — `save` acquires the writer
+    /// lock before invoking the backup.
     fn stage_backup(&self, bytes: &[u8]) -> Result<tempfile::NamedTempFile, ApiError> {
-        let parent = self.path.parent().ok_or(ApiError::Storage)?;
+        let parent = super::lock_dir_path(&self.path);
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
         temp.write_all(bytes).map_err(|_| ApiError::Storage)?;
         temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
