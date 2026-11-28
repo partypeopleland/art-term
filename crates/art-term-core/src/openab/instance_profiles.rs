@@ -207,10 +207,13 @@ impl HostStore {
     /// One-time snapshot of the pre-desktop catalog, invoked from `save`
     /// only after the candidate validated and serialized. `expected` is
     /// the fingerprint `ensure_source` already verified, so a concurrent
-    /// external edit aborts before the backup is written. Returns whether
-    /// THIS call created the file, so `save` can roll it back when the
-    /// catalog persist fails — the backup may only exist for a catalog
-    /// that actually migrated.
+    /// external edit aborts before the backup is written. First writer
+    /// wins: an existing backup is never overwritten, republished, or
+    /// deleted — after validation it stays untouched even when it holds
+    /// older bytes than the current catalog. Returns whether THIS call
+    /// created the file, so `save` can roll it back when the catalog
+    /// persist fails — the backup may only exist for a catalog that
+    /// actually migrated.
     pub(super) fn backup_before_desktops(
         &self,
         expected: &Option<Vec<u8>>,
@@ -221,39 +224,25 @@ impl HostStore {
         if fingerprint(Some(&bytes)) != *expected {
             return Err(ApiError::StateChanged);
         }
-        let backup = self.path.with_file_name("connections.pre-desktops.toml");
+        let backup = super::backup_path(&self.path);
         match fs::symlink_metadata(&backup) {
             Ok(_) => {
                 // An existing snapshot is only acceptable as a plain
-                // private file; anything else is left untouched.
+                // private file; anything else is left untouched and
+                // rejected. Valid or not, its bytes are never changed.
                 validate_backup_file(&backup)?;
-                // Already byte-identical to the current pre-desktop
-                // catalog → nothing to do. Different content means a
-                // stale snapshot (catalog edited after it was taken,
-                // e.g. by an interrupted earlier attempt) → republish
-                // the exact current bytes; the catalog is still
-                // schema-5 here, so they ARE the pre-desktop catalog.
-                if fs::read(&backup).map_err(|_| ApiError::Storage)? == bytes {
-                    return Ok(false);
-                }
-                let temp = self.stage_backup(&bytes)?;
-                temp.persist(&backup).map_err(|_| ApiError::Storage)?;
                 Ok(false)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let temp = self.stage_backup(&bytes)?;
                 match temp.persist_noclobber(&backup) {
                     Ok(_) => Ok(true),
-                    // A non-cooperating writer published first; accept
-                    // it only when it is a valid private file holding
-                    // the same pre-desktop bytes.
+                    // A non-cooperating writer published first; first
+                    // writer wins — keep its file if it is a valid
+                    // private backup, regardless of its content.
                     Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         validate_backup_file(&backup)?;
-                        if fs::read(&backup).map_err(|_| ApiError::Storage)? == bytes {
-                            Ok(false)
-                        } else {
-                            Err(ApiError::Storage)
-                        }
+                        Ok(false)
                     }
                     Err(_) => Err(ApiError::Storage),
                 }
@@ -263,7 +252,7 @@ impl HostStore {
     }
     /// Stage the pre-desktop snapshot in a sibling temp file (write +
     /// fsync, owner-only perms); publishing is the caller's choice of
-    /// atomic no-clobber or atomic replace.
+    /// atomic no-clobber publish.
     fn stage_backup(&self, bytes: &[u8]) -> Result<tempfile::NamedTempFile, ApiError> {
         let parent = self.path.parent().ok_or(ApiError::Storage)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
@@ -273,7 +262,10 @@ impl HostStore {
     }
 }
 /// An existing backup must be a regular, non-symlink file with
-/// owner-only permissions before it is trusted or replaced.
+/// owner-only permissions (umask may strip owner bits, so e.g. 0400 is
+/// acceptable; group/other access is not) before it is trusted. Only a
+/// single `symlink_metadata` lstat is used — no read — so the check is
+/// atomic with respect to path swaps.
 fn validate_backup_file(path: &std::path::Path) -> Result<(), ApiError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| ApiError::Storage)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {

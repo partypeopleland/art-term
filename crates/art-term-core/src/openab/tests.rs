@@ -2548,7 +2548,7 @@ fn stale_instance_cannot_touch_the_migration_backup() {
 }
 
 #[test]
-fn migration_republishes_a_stale_pre_desktop_backup() {
+fn migration_keeps_an_existing_backup_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
@@ -2557,7 +2557,8 @@ fn migration_republishes_a_stale_pre_desktop_backup() {
         .unwrap();
     let backup = dir.path().join("connections.pre-desktops.toml");
     // A leftover snapshot from an interrupted earlier attempt holds
-    // bytes that no longer match the catalog.
+    // bytes that no longer match the catalog. First writer wins: a
+    // valid private backup is kept verbatim, never republished.
     std::fs::write(&backup, "connections = []\n").unwrap();
     #[cfg(unix)]
     {
@@ -2568,7 +2569,6 @@ fn migration_republishes_a_stale_pre_desktop_backup() {
     store
         .add("Second".into(), "https://second.test".into(), secret())
         .unwrap();
-    let pre_migration = std::fs::read(&path).unwrap();
     store
         .save_desktop(
             None,
@@ -2578,10 +2578,113 @@ fn migration_republishes_a_stale_pre_desktop_backup() {
             Some(secret()),
         )
         .unwrap();
-    // The migration republishes the backup with the EXACT bytes that
-    // preceded it, not the stale leftover.
-    assert_eq!(std::fs::read(&backup).unwrap(), pre_migration);
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        b"connections = []\n".as_slice()
+    );
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("schema_version = 6"));
+}
+
+#[test]
+fn remigration_after_removing_all_desktops_keeps_the_original_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    let backup = dir.path().join("connections.pre-desktops.toml");
+    let desktop = store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    let original = std::fs::read(&backup).unwrap();
+    // Removing the last desktop returns the catalog to schema 5 with
+    // new bytes; re-adding a desktop re-triggers the migration, but the
+    // ORIGINAL pre-desktop snapshot must survive untouched.
+    store.delete_desktop(&desktop.id, desktop.revision).unwrap();
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("schema_version = 6"));
+    store
+        .save_desktop(
+            None,
+            None,
+            "Other".into(),
+            "https://other.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("schema_version = 6"));
+}
+
+#[test]
+fn custom_catalog_name_gets_its_own_backup_and_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("custom.toml");
+    let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    store
+        .save_desktop(
+            None,
+            None,
+            "Screen".into(),
+            "https://screen.test/mcp".into(),
+            Some(secret()),
+        )
+        .unwrap();
+    // The snapshot and lock sidecar derive from the catalog file name,
+    // so a custom catalog never shares `connections.*` artifacts.
+    assert!(dir.path().join("custom.pre-desktops.toml").exists());
+    assert!(dir.path().join("custom.toml.lock").exists());
+    assert!(!dir.path().join("connections.pre-desktops.toml").exists());
+    assert!(!dir.path().join("connections.toml.lock").exists());
+}
+
+#[test]
+fn writer_lock_serializes_concurrent_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = Arc::new(HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap());
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    let lock_path = dir.path().join("connections.toml.lock");
+    assert!(lock_path.exists());
+    // Hold the advisory lock on a raw fd; any save on this catalog must
+    // wait for it because `save` holds the lock through persist.
+    let blocker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    blocker.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = store.clone();
+    let handle = std::thread::spawn(move || {
+        let result = worker.add("Blocked".into(), "https://blocked.test".into(), secret());
+        let _ = tx.send(result.is_ok());
+    });
+    // While the blocker holds the lock the worker cannot finish; give
+    // it a scheduling window, then prove it is still waiting.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(rx.try_recv().is_err());
+    blocker.unlock().unwrap();
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    handle.join().unwrap();
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("blocked.test"));
 }
