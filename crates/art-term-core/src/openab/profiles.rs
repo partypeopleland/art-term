@@ -339,14 +339,15 @@ fn is_verbatim_path(_path: &Path) -> bool {
 /// Canonical identity for sidecar derivation: resolves the catalog's
 /// real parent directory and on-disk file name so alias spellings —
 /// case differences on case-insensitive filesystems, `foo` vs `foo.`
-/// normalization on Windows — converge on ONE lock directory whenever
-/// the file exists. When the catalog does not exist yet, the
-/// canonicalized parent is joined with the literal file name; the
-/// first successful save then makes later `canonicalize` calls
-/// converge. Residual micro-race: two stores creating the same catalog
-/// under different alias spellings before either file exists derive
-/// different lock dirs — `persist_bytes`'s `persist_noclobber` on the
-/// absent-catalog path still prevents a silent last-write-wins, and
+/// normalization on Windows — converge whenever the file exists. The
+/// shared writer lock lives at `<canonical-parent>/.art-term-lock`,
+/// so parent aliases always share it. When the catalog does not exist
+/// yet, the canonicalized parent is joined with the literal file
+/// name; the first successful save then makes later `canonicalize`
+/// calls converge — until then two alias spellings can derive
+/// different backup names (accepted: at worst a duplicate untidy
+/// backup, never corruption). `persist_bytes`'s `persist_noclobber`
+/// on the absent-catalog path prevents a silent last-write-wins, and
 /// `ensure_source`'s fingerprint check guards the catalog content
 /// itself.
 fn catalog_identity(path: &Path) -> PathBuf {
@@ -362,90 +363,19 @@ fn catalog_identity(path: &Path) -> PathBuf {
     };
     normalized_identity(identity, is_verbatim_path(path))
 }
-/// Case-normalized file name for LOCK sidecar derivation:
-/// Unicode-aware `to_lowercase` for UTF-8 names (covers folds like
-/// U+212A KELVIN SIGN -> `k` and the default-ignorable removals
-/// casefold filesystems apply), ASCII-lowercase bytes for non-UTF-8
-/// unix names. Only the LOCK namespace is normalized — never the
-/// backup (`derived_name` keeps exact bytes): over-merging locks on a
-/// case-sensitive fs merely serializes saves (safe), while over-merging
-/// backups would make distinct catalogs share one snapshot (harmful).
-/// Accepted residual: case-aliased spellings of the same catalog can
-/// still produce duplicate untidy backup files on casefold fs — each
-/// holds valid pre-desktop bytes and the names differ, so nothing
-/// false-accepts.
-fn normalized_file_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
-    if let Some(text) = name.to_str() {
-        return std::ffi::OsString::from(text.to_lowercase());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::ffi::OsStringExt;
-        let lowered: Vec<u8> = name
-            .as_bytes()
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .collect();
-        std::ffi::OsString::from_vec(lowered)
-    }
-    #[cfg(not(unix))]
-    {
-        // Non-UTF-8 names outside unix (Windows WTF-8 with unpaired
-        // surrogates) cannot be safely rebuilt into an OsString; keep
-        // the verbatim name — an exotic residual where the hash input
-        // stays case-sensitive.
-        name.to_os_string()
-    }
-}
-/// Per-catalog sidecar directory name from a (canonical) file name:
-/// the case-normalized name plus `.art-term-lock` (`connections.toml`
-/// -> `connections.toml.art-term-lock/`). Normalizing BEFORE measuring
-/// length, truncating and hashing makes every case/length alias of the
-/// same catalog converge on ONE lock dir — `aaa…k` (255B) and
-/// `aaa…K`-fold variants can no longer split into flat vs hashed
-/// sidecars. A directory path cannot be atomically replaced by a
-/// catalog file save the way a flat sidecar file could, so no catalog
-/// filename can impersonate the lock — and `check_path` reserves the
-/// `.art-term-lock` suffix for catalog paths entirely. Overlong names
-/// fall back to `<truncated>-<sha256-16>.art-term-lock` computed on the
-/// NORMALIZED name so the hash and the visible prefix agree.
-fn lock_dir_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
-    const MAX_NAME: usize = 255;
-    const SUFFIX: &str = ".art-term-lock";
-    let normalized = normalized_file_name(file_name);
-    let mut name = normalized.clone();
-    name.push(SUFFIX);
-    if name.len() <= MAX_NAME {
-        return name;
-    }
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(normalized.as_encoded_bytes());
-    let hash = digest[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let lossy = normalized.to_string_lossy();
-    let budget = MAX_NAME - SUFFIX.len() - 1 - hash.len();
-    let mut end = 0;
-    for (i, c) in lossy.char_indices() {
-        if i + c.len_utf8() > budget {
-            break;
-        }
-        end = i + c.len_utf8();
-    }
-    std::ffi::OsString::from(format!("{}-{hash}{SUFFIX}", &lossy[..end]))
-}
-/// `<canonical-parent>/<file-name>.art-term-lock` — the per-catalog
-/// writer-lock directory. The pre-desktops backup is NOT inside it:
-/// it stays a flat `<stem>.pre-desktops<.ext>` sibling (see
-/// `backup_path`) to preserve the released restore contract.
+/// `<canonical-parent>/.art-term-lock` — ONE writer-lock directory
+/// shared by every catalog in the same parent directory. Per-parent
+/// (not per-catalog) locking is deliberate: catalog saves are rare and
+/// short, so over-serializing them is safe, and it eliminates ALL
+/// per-catalog lock-name derivation — casefold aliases of the parent
+/// resolve through the filesystem itself, so aliased spellings always
+/// share this lock. The pre-desktops backup is NOT inside it: it stays
+/// a flat `<stem>.pre-desktops<.ext>` sibling (see `backup_path`) to
+/// preserve the released restore contract.
 fn lock_dir_path(path: &Path) -> PathBuf {
-    let identity = catalog_identity(path);
-    let name = lock_dir_name(identity.file_name().unwrap_or_default());
-    match identity.parent() {
-        Some(parent) => parent.join(name),
-        None => PathBuf::from(name),
+    match catalog_identity(path).parent() {
+        Some(parent) => parent.join(".art-term-lock"),
+        None => PathBuf::from(".art-term-lock"),
     }
 }
 /// Flat sidecar file name derived from a catalog path: `stem` +
@@ -458,9 +388,9 @@ fn lock_dir_path(path: &Path) -> PathBuf {
 /// NAME_MAX fallback: when stem + marker + extension would exceed 255
 /// bytes, the name becomes `<marker>-<16 hex of SHA-256(file_name)>.toml`
 /// — bounded, unique per catalog name, and still marker-distinct. The
-/// hash deliberately uses the EXACT file-name bytes (unlike the lock
-/// dir's case-normalized hash): over-merging here would make two
-/// distinct long-named catalogs share one backup file — harmful.
+/// hash deliberately uses the EXACT file-name bytes: over-merging
+/// would make two distinct long-named catalogs share one backup file —
+/// harmful.
 /// Accepted residual: case-aliased spellings of the same >255-byte
 /// catalog on a casefold filesystem can produce two backup files —
 /// untidy, not corrupting (each holds valid pre-desktop bytes, and the
@@ -494,19 +424,21 @@ fn derived_name(path: &Path, marker: &str) -> PathBuf {
 /// extension keeps its separator so the two never collide).
 ///
 /// Accepted residual (released behavior, documented in
-/// docs/refarch/connections.md): a flat backup name can only end in
-/// `.art-term-lock` when the catalog's own file name does — which
-/// `check_path` rejects — so a legal catalog's backup can never collide
-/// with a lock DIRECTORY path. The real residual is a user catalog
-/// literally AT a `*.pre-desktops.*` path (e.g. `x.pre-desktops.toml`
-/// alongside catalog `x.toml`): first-writer-wins treats that file as
-/// the existing backup and never overwrites it, exactly as released
-/// versions did for `connections.pre-desktops.toml`.
+/// docs/refarch/connections.md): the flat backup name is derived from
+/// the catalog name, so ANY user file that happens to sit at that
+/// derived path — most notably a catalog literally named
+/// `x.pre-desktops.toml` next to catalog `x.toml` — is treated as the
+/// existing backup by first-writer-wins and never overwritten, exactly
+/// as released versions did for `connections.pre-desktops.toml`. The
+/// shared `.art-term-lock/` directory cannot collide with a backup:
+/// only the exact name `.art-term-lock` is reserved, and no derived
+/// backup name equals it.
 pub(super) fn backup_path(path: &Path) -> PathBuf {
     derived_name(&catalog_identity(path), "pre-desktops")
 }
-/// Create (or validate) the per-catalog lock directory: it must be a
-/// real directory — creation refuses to touch anything else, and a
+/// Create (or validate) the shared per-directory lock directory: it
+/// must be a real directory — creation refuses to touch anything else,
+/// and a
 /// regular file squatting on the reserved name is a loud `Storage`
 /// error rather than silent replacement. The parent already exists
 /// (the catalog lives beside it), so no intermediates are created.
@@ -625,31 +557,27 @@ fn context(profile: &HostProfile) -> CredentialContext {
         revision: profile.revision,
     }
 }
-/// `.art-term-lock` suffix test on one path component. The compare is
-/// ASCII case-insensitive on EVERY platform: ext4 supports per-directory
-/// casefold on Linux (where `X.ART-TERM-LOCK` can resolve into our lock
-/// dir) and glibc `realpath` preserves the supplied spelling, so an
-/// exact-byte check would let a case alias slip through anywhere.
-/// Over-rejecting a bizarre user directory like `Foo.Art-Term-Lock`
-/// is harmless — it sits inside our reserved-ish namespace anyway.
-/// On Windows the component is first normalized for Win32's trailing
-/// dot/space stripping (`x.art-term-lock.` resolves to
-/// `x.art-term-lock`). Non-UTF-8 names are compared on raw bytes —
-/// the ASCII suffix has no defined casefold there.
+/// Is one path component exactly the reserved lock-directory name
+/// `.art-term-lock`? With the per-PARENT lock scheme the reserved name
+/// is a single fixed directory per catalog directory — `foo.art-term-lock`
+/// or `MixedCase.ArT-Term-lOcK` are just ordinary filenames now, NOT
+/// reserved. The compare must still defeat filesystem case folding:
+/// ext4 casefold dirs and case-insensitive volumes resolve
+/// `.ART-TERM-LOCK` into our lock dir, and casefold also REMOVES
+/// default-ignorable code points (ZWJ/ZWNJ, soft hyphen), so
+/// `.art-term-loc<ZWJ>k` lands inside the namespace too.
 ///
-/// The compare goes further than `to_lowercase`: after lowercasing,
-/// only ASCII chars are RETAINED before the suffix test. ext4
-/// casefold also REMOVES default-ignorable code points (ZWJ/ZWNJ,
-/// soft hyphen, etc.), so `.art-term-loc<ZWJ>k` resolves into the
-/// reserved directory while any plain lowercase compare would pass it.
-/// Stripping non-ASCII after `to_lowercase` catches both the Kelvin
-/// fold and ignorable-removal folds in one step. False positives —
-/// rejecting names that merely look like the suffix once non-ASCII is
-/// stripped — are harmless conservative rejects inside a private
-/// config directory. Non-UTF-8 components fall back to
-/// ASCII-insensitive byte compare.
+/// For UTF-8-decodable components: Win32 trailing dot/space
+/// normalization first (`.art-term-lock.` resolves to
+/// `.art-term-lock` on Windows), then `to_lowercase`, then retain only
+/// ASCII chars, then compare for EQUALITY with `.art-term-lock`.
+/// Stripping non-ASCII after lowercasing catches the Kelvin fold
+/// (U+212A -> `k`) and ignorable-removal folds in one step; false
+/// positives are harmless conservative rejects in a private config
+/// dir. Non-UTF-8 components get an ASCII-insensitive byte equality —
+/// they cannot spell the ASCII name any other way.
 fn is_lock_component(name: &std::ffi::OsStr) -> bool {
-    const SUFFIX: &str = ".art-term-lock";
+    const NAME: &str = ".art-term-lock";
     let normalized = normalized_component(name);
     if let Some(text) = normalized.to_str() {
         let folded: String = text
@@ -657,25 +585,25 @@ fn is_lock_component(name: &std::ffi::OsStr) -> bool {
             .chars()
             .filter(|c| c.is_ascii())
             .collect();
-        return folded.ends_with(SUFFIX);
+        return folded == NAME;
     }
-    let bytes = normalized.as_encoded_bytes();
-    bytes.len() >= SUFFIX.len()
-        && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX.as_bytes())
+    normalized
+        .as_encoded_bytes()
+        .eq_ignore_ascii_case(NAME.as_bytes())
 }
 fn has_lock_component(path: &Path) -> bool {
     path.components().any(|c| is_lock_component(c.as_os_str()))
 }
 fn check_path(path: &Path) -> Result<(), ApiError> {
-    // Catalog paths may not live inside the reserved per-catalog
-    // sidecar namespace: any component ending `.art-term-lock` is our
-    // lock directory, and files beneath it (including one literally
-    // named `lock`) are sidecars, never catalogs. The suffix is also
-    // reserved for catalog file names themselves so a catalog can
-    // never squat on another catalog's lock directory name. Both the
+    // Catalog paths may not live inside the reserved per-directory
+    // lock namespace: a component that IS `.art-term-lock` (under any
+    // filesystem case/ignorable fold) is our shared lock directory, and
+    // files beneath it (including one literally named `lock`) are
+    // sidecars, never catalogs. A catalog file literally AT that name
+    // is rejected too — it would squat on the directory. Both the
     // literal spelling AND the canonicalized identity are checked —
     // on case-insensitive or casefolded volumes an alias like
-    // `X.ART-TERM-LOCK` resolves into the real lock dir even when the
+    // `.ART-TERM-LOCK` resolves into the real lock dir even when the
     // literal component bytes differ, and Win32 trailing dot/space
     // normalization is applied per component.
     if has_lock_component(path) || has_lock_component(&catalog_identity(path)) {
@@ -1005,14 +933,16 @@ impl HostStore {
         *guard = next;
         Ok(())
     }
-    /// Advisory writer lock for this catalog path: a per-catalog
-    /// directory `<file-name>.art-term-lock/` containing an empty `lock`
+    /// Advisory writer lock for this catalog path: the SHARED
+    /// per-directory `.art-term-lock/` containing an empty `lock`
     /// file, flock'd for the whole backup→persist→rollback critical
-    /// section in `save`. A directory cannot be atomically replaced by
-    /// a catalog save, so no catalog filename can collide with or
-    /// impersonate the lock; if a regular file squats on the reserved
-    /// directory name the save fails loudly with `Storage`. Contents
-    /// are never written — no secrets.
+    /// section in `save`. One lock serializes every catalog in the
+    /// same directory — saves are rare and short, so the broader
+    /// exclusion is cheap, and it needs no per-catalog name derivation
+    /// (casefold aliases of the parent resolve through the filesystem
+    /// itself). If a regular file squats on the reserved directory
+    /// name the save fails loudly with `Storage`. Contents are never
+    /// written — no secrets.
     fn writer_lock(&self) -> Result<std::fs::File, ApiError> {
         let dir = lock_dir_path(&self.path);
         ensure_lock_dir(&dir)?;
@@ -1062,12 +992,13 @@ impl HostStore {
         //
         // When the catalog did NOT exist at fingerprint-check time
         // (`state.fingerprint` is `None`), publish with no-clobber
-        // instead: two stores racing to create the same absent catalog
-        // under case-aliased spellings (which derive different lock
-        // dirs on case-insensitive volumes for >255-byte names) would
-        // otherwise both pass `ensure_source` and the later save would
-        // silently overwrite the earlier one. `AlreadyExists` means a
-        // competing creator won — our snapshot is stale, so this is a
+        // instead: cooperating writers share the parent lock, but a
+        // NON-cooperating creator — an external process or a writer
+        // that does not take our flock — can still appear between
+        // `ensure_source` and this publish, and a plain `persist`
+        // would silently overwrite it. `AlreadyExists` means someone
+        // else created the catalog first — our snapshot is stale, so
+        // this is a
         // `StateChanged`, not a storage failure. `tempfile`'s
         // `persist_noclobber` atomically publishes the destination
         // without overwriting an existing file, per-platform (MoveFileEx

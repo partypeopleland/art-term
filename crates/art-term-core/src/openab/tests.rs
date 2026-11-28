@@ -2650,15 +2650,12 @@ fn custom_catalog_name_gets_its_own_backup_and_lock() {
             Some(secret()),
         )
         .unwrap();
-    // The snapshot and lock directory derive from the catalog file
-    // name, so a custom catalog never shares `connections.*` artifacts.
+    // The snapshot is a flat derived sibling; the writer lock is the
+    // shared per-directory `.art-term-lock/` — catalog names no longer
+    // appear in sidecar paths at all.
     assert!(dir.path().join("custom.pre-desktops.toml").exists());
-    assert!(dir
-        .path()
-        .join("custom.toml.art-term-lock")
-        .join("lock")
-        .exists());
-    assert!(!dir.path().join("connections.toml.art-term-lock").exists());
+    assert!(dir.path().join(".art-term-lock").join("lock").exists());
+    assert!(!dir.path().join("custom.toml.art-term-lock").exists());
 }
 
 #[test]
@@ -2793,10 +2790,7 @@ fn writer_lock_serializes_concurrent_saves() {
     store
         .add("Host".into(), "https://host.test".into(), secret())
         .unwrap();
-    let lock_path = dir
-        .path()
-        .join("connections.toml.art-term-lock")
-        .join("lock");
+    let lock_path = dir.path().join(".art-term-lock").join("lock");
     assert!(lock_path.exists());
     // Hold the advisory lock on a raw fd; any save on this catalog must
     // wait for it because `save` holds the lock through persist.
@@ -2848,10 +2842,7 @@ fn writer_lock_is_held_while_persist_runs() {
     // writer lock, so an independent fd on the sidecar must fail
     // try_lock there. try_lock never blocks, so this cannot deadlock
     // even though the fault also runs under the state mutex.
-    let lock_path = dir
-        .path()
-        .join("connections.toml.art-term-lock")
-        .join("lock");
+    let lock_path = dir.path().join(".art-term-lock").join("lock");
     let fault_path = lock_path.clone();
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     store.arm_persist_fault(move || {
@@ -2885,10 +2876,11 @@ fn writer_lock_is_held_while_persist_runs() {
 #[test]
 fn lock_and_backup_namespaces_never_collide() {
     let dir = tempfile::tempdir().unwrap();
-    // The flat backup names and the lock DIRECTORY names derive from
-    // different suffixes, so no pair of arbitrary catalog filenames can
-    // make a backup path equal a lock path — and `check_path` reserves
-    // `.art-term-lock` so no catalog can squat on a lock dir.
+    // Flat backup names derive from each catalog's own file name while
+    // the writer lock is ONE shared `.art-term-lock/` per directory —
+    // no pair of catalog filenames can make a backup path equal the
+    // lock path, and `check_path` reserves the exact `.art-term-lock`
+    // name so no catalog can squat inside it.
     for (name, url) in [
         ("team.lock", "https://lock.test"),
         ("team.pre-desktops", "https://pre.test"),
@@ -2917,14 +2909,13 @@ fn lock_and_backup_namespaces_never_collide() {
         .unwrap()
         .contains("https://pre.test"));
     assert_ne!(backup_a, backup_b);
-    // Locks are directories containing an empty `lock` file — never
-    // files that could be mistaken for backups.
-    for dir_name in ["team.lock.art-term-lock", "team.pre-desktops.art-term-lock"] {
-        let meta = std::fs::metadata(dir.path().join(dir_name)).unwrap();
-        assert!(meta.is_dir());
-        let lock = std::fs::metadata(dir.path().join(dir_name).join("lock")).unwrap();
-        assert!(lock.is_file() && lock.len() == 0);
-    }
+    // Both catalogs share the ONE `.art-term-lock/` directory holding
+    // an empty `lock` file — a directory, never a file that could be
+    // mistaken for a backup.
+    let lock_dir = dir.path().join(".art-term-lock");
+    assert!(std::fs::metadata(&lock_dir).unwrap().is_dir());
+    let lock = std::fs::metadata(lock_dir.join("lock")).unwrap();
+    assert!(lock.is_file() && lock.len() == 0);
     // `team.pre-desktops.lock` is the flat backup FILE for `team.lock`,
     // not a directory and not a lock artifact.
     assert!(std::fs::metadata(dir.path().join("team.pre-desktops.lock"))
@@ -2941,11 +2932,10 @@ fn stray_file_at_lock_dir_path_fails_loudly() {
     store
         .add("Host".into(), "https://host.test".into(), secret())
         .unwrap();
-    // Squat the reserved lock directory name with a regular file —
-    // e.g. a catalog or stray file literally named
-    // `x.toml.art-term-lock`. The save must fail loudly with Storage
-    // rather than silently replacing or ignoring it.
-    let lock_dir = dir.path().join("x.toml.art-term-lock");
+    // Squat the shared lock directory name with a regular file. The
+    // save must fail loudly with Storage rather than silently
+    // replacing or ignoring it.
+    let lock_dir = dir.path().join(".art-term-lock");
     std::fs::remove_dir_all(&lock_dir).unwrap();
     std::fs::write(&lock_dir, b"not a dir").unwrap();
     let before = std::fs::read(&path).unwrap();
@@ -2971,9 +2961,11 @@ fn stray_file_at_lock_dir_path_fails_loudly() {
 fn long_catalog_names_use_bounded_derived_sidecars() {
     let dir = tempfile::tempdir().unwrap();
     // ~240-byte stem: stem + ".pre-desktops.toml" exceeds NAME_MAX
-    // (255), and file-name + ".art-term-lock" does too, so both
-    // sidecars must fall back to bounded hashed names while the
-    // catalog itself (244 bytes) still persists normally.
+    // (255), so the flat backup must fall back to a bounded hashed
+    // name while the catalog itself (244 bytes) still persists
+    // normally. The writer lock needs no per-name derivation at all —
+    // it is the shared `.art-term-lock/` regardless of catalog name
+    // length.
     let name = format!("{}.toml", "a".repeat(240));
     let path = dir.path().join(&name);
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
@@ -2989,27 +2981,21 @@ fn long_catalog_names_use_bounded_derived_sidecars() {
             Some(secret()),
         )
         .unwrap();
-    // Bounded names: flat backup `pre-desktops-<hash>.toml` file and a
-    // `<trunc>-<hash>.art-term-lock/` directory, all <= 255 bytes.
+    // Bounded backup name: flat `pre-desktops-<hash>.toml` file, and
+    // the shared `.art-term-lock/` directory holding the empty lock.
     let mut backups = Vec::new();
-    let mut lock_dirs = Vec::new();
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let entry = entry.unwrap();
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy().into_owned();
+        let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with("pre-desktops-") {
             backups.push(name);
-        } else if name.ends_with(".art-term-lock") {
-            lock_dirs.push(name);
         }
     }
     assert_eq!(backups.len(), 1);
-    assert_eq!(lock_dirs.len(), 1);
-    assert!(backups[0].len() <= 255 && lock_dirs[0].len() <= 255);
-    assert_ne!(backups[0], lock_dirs[0]);
-    let sidecar = dir.path().join(&lock_dirs[0]);
-    assert!(std::fs::metadata(&sidecar).unwrap().is_dir());
-    assert_eq!(std::fs::metadata(sidecar.join("lock")).unwrap().len(), 0);
+    assert!(backups[0].len() <= 255);
+    let lock_dir = dir.path().join(".art-term-lock");
+    assert!(std::fs::metadata(&lock_dir).unwrap().is_dir());
+    assert_eq!(std::fs::metadata(lock_dir.join("lock")).unwrap().len(), 0);
     // The backup holds the real pre-desktop catalog bytes.
     let backup = std::fs::read(dir.path().join(&backups[0])).unwrap();
     assert!(String::from_utf8(backup)
@@ -3029,22 +3015,17 @@ fn catalog_paths_inside_the_lock_namespace_are_rejected() {
     store
         .add("Host".into(), "https://host.test".into(), secret())
         .unwrap();
-    // The lock directory now exists with `lock` inside; a catalog
-    // pointed INTO the reserved namespace must be refused — its saves
-    // would otherwise atomically replace the lock inode.
+    // The shared `.art-term-lock/` directory now exists with `lock`
+    // inside; a catalog pointed INTO the reserved namespace must be
+    // refused — its saves would otherwise atomically replace the lock
+    // inode. Only the EXACT name `.art-term-lock` is reserved;
+    // case/ignorable-fold variants resolve into it on casefold
+    // filesystems and are rejected on every platform.
     for bad in [
-        dir.path()
-            .join("connections.toml.art-term-lock")
-            .join("lock"),
-        dir.path()
-            .join("connections.toml.art-term-lock")
-            .join("backup"),
-        dir.path().join("squat.art-term-lock"),
-        // Case variants are rejected on every platform: ext4
-        // casefold dirs and case-insensitive volumes would resolve
-        // these into the real lock namespace.
-        dir.path().join("Squat.ART-TERM-Lock"),
-        dir.path().join("MixedCase.ArT-Term-lOcK").join("lock"),
+        dir.path().join(".art-term-lock").join("lock"),
+        dir.path().join(".art-term-lock").join("backup"),
+        dir.path().join(".ART-TERM-LOCK").join("lock"),
+        dir.path().join(".art-term-loc\u{212A}"),
     ] {
         assert!(
             matches!(
@@ -3054,14 +3035,15 @@ fn catalog_paths_inside_the_lock_namespace_are_rejected() {
             "load accepted {bad:?}"
         );
     }
-    // A catalog file literally named with the reserved suffix is
-    // refused as well — it would squat on another catalog's lock dir.
-    let squatter = dir.path().join("other.toml.art-term-lock");
-    std::fs::write(&squatter, "connections = []\n").unwrap();
-    assert!(matches!(
-        HostStore::load(squatter, Arc::new(FixtureCipher)),
-        Err(ApiError::Protocol)
-    ));
+    // Names that merely END with the old per-catalog suffix are NOT
+    // reserved anymore — the lock is a single fixed directory, so
+    // `x.art-term-lock` is an ordinary catalog file sharing the same
+    // `.art-term-lock/` lock.
+    let ordinary = dir.path().join("x.art-term-lock");
+    let other = HostStore::load(ordinary, Arc::new(FixtureCipher)).unwrap();
+    other
+        .add("Host".into(), "https://other.test".into(), secret())
+        .unwrap();
     // The real catalog still works.
     store
         .save_desktop(
@@ -3072,4 +3054,14 @@ fn catalog_paths_inside_the_lock_namespace_are_rejected() {
             Some(secret()),
         )
         .unwrap();
+    // LAST: a catalog file literally AT the reserved name is refused —
+    // it would squat on the lock directory itself. (Checked after all
+    // saves because replacing the directory with a file breaks them.)
+    let squatter = dir.path().join(".art-term-lock");
+    std::fs::remove_dir_all(&squatter).unwrap();
+    std::fs::write(&squatter, "connections = []\n").unwrap();
+    assert!(matches!(
+        HostStore::load(squatter, Arc::new(FixtureCipher)),
+        Err(ApiError::Protocol)
+    ));
 }

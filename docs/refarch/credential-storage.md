@@ -47,7 +47,7 @@ Android 的 marker 記錄 operator key 曾經使用過，並不保存金鑰。�
 | TUI TOML 同目錄 `<filename>.vault-lock` | 程序間互斥；儲存及其 cipher 的所有持有者離開後才釋放 |
 | 使用者在系統選檔器指定的連線 JSON | 含管理憑證時以檔案密碼加密整份內容；不含憑證時為明文設定。自行保管／搬移，不放 Git 或公開文件 |
 
-HostStore 使用同目錄暫存檔及原子替換，revision/context 保護憑證綁定；讀檔／解密失敗保留原資料。保存／取得 snapshot 前核對載入檔案的指紋；檔案被外部修改或刪除時拒絕過期操作，請重啟。Host revision 與匯入預覽的 store snapshot 核對是程序內 compare-and-swap（CAS，狀態仍符合讀取基線才套用）保護；HostStore 另以同目錄 `<檔名>.art-term-lock/` 內的 advisory flock 序列化跨程序寫入（合作式鎖，非強制互斥），無 watcher。Windows／Android 仍不能多個 App 同寫；TUI 另以 vault lock 拒絕第二個寫入者。備份前關閉所有使用該設定的程序。
+HostStore 使用同目錄暫存檔及原子替換，revision/context 保護憑證綁定；讀檔／解密失敗保留原資料。保存／取得 snapshot 前核對載入檔案的指紋；檔案被外部修改或刪除時拒絕過期操作，請重啟。Host revision 與匯入預覽的 store snapshot 核對是程序內 compare-and-swap（CAS，狀態仍符合讀取基線才套用）保護；HostStore 另以同目錄共用的 `.art-term-lock/` 內 advisory flock 序列化跨程序寫入（合作式鎖，非強制互斥，同目錄所有連線檔共用一個鎖），無 watcher。Windows／Android 仍不能多個 App 同寫；TUI 另以 vault lock 拒絕第二個寫入者。備份前關閉所有使用該設定的程序。
 
 ## 純終端的帳號金鑰
 
