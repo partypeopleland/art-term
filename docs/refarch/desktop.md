@@ -36,7 +36,7 @@ Main 的 Screens 列出實際儲存的桌面與數量，可像其他分類收合
 
 App 原生層保存及解密 token，WebView 只接收非秘密 metadata 與已驗證圖片，不能讀回已存 token。每次操作協商 MCP `initialize`、`notifications/initialized` 與 `Mcp-Session-Id`，接受有界 JSON／SSE，核對 JSON-RPC id、error、`isError`、PNG／JPEG 與尺寸。預覽直接呼叫 screenshot，不以 `tools/list` 成功作為前置。
 
-URL 不允許帳密、query 或 fragment。HTTPS 使用正常憑證驗證；HTTP 僅允許 loopback 或 Tailnet 位址 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`。每次新連線解析並固定到驗證過的位址，不接受 redirect 或環境 proxy。App 與 adapter 使用同一規則。JSON／SSE 最多 16 MiB，截圖上限 20 秒；每次操作結束 best-effort DELETE MCP session，不因失敗重播工具呼叫。圖片及回應另受格式、大小與尺寸界限保護。
+URL 不允許帳密、query 或 fragment。HTTPS 使用正常憑證驗證；HTTP 僅允許 loopback 或 Tailnet 位址 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`。每次新連線解析並固定到驗證過的位址，不接受 redirect 或環境 proxy。App 與 adapter 使用同一規則。JSON／SSE 最多 16 MiB，每個 JSON-RPC 請求各以 20 秒為逾時上限；每次操作結束 best-effort DELETE MCP session，不因失敗重播工具呼叫。圖片及回應另受格式、大小與尺寸界限保護。
 
 工具取消依逾時／關閉連線收尾；協定可用時 best-effort 發送 `notifications/cancelled`。取消不能保證撤銷上游已開始的操作。錯誤訊息不回顯 token 或完整私人設定。
 

@@ -598,6 +598,9 @@ mod tests {
                     .contains("authorization: bearer fixture-native-token"));
                 if header.starts_with("DELETE") {
                     methods.push("DELETE".into());
+                    assert!(header
+                        .to_lowercase()
+                        .contains("mcp-session-id: native-fixture-session"));
                     stream
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -675,6 +678,9 @@ mod tests {
                 let header = String::from_utf8(raw).unwrap();
                 if header.starts_with("DELETE") {
                     methods.push("DELETE".into());
+                    assert!(header
+                        .to_lowercase()
+                        .contains("mcp-session-id: native-fixture-session"));
                     stream
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -819,11 +825,15 @@ mod tests {
         let mut m = Mcp::connect(snapshot(url)).await.unwrap();
         m.next += 1;
         let body = json!({"jsonrpc":"2.0","id":m.next,"method":"tools/call","params":{"name":"screenshot","arguments":{}}});
-        assert!(matches!(
-            m.request_within(body, Some(m.next), Duration::from_millis(120))
-                .await,
-            Err(McpError::Timeout)
-        ));
+        // Independent guard: a timeout regression must fail promptly
+        // instead of hanging the test until CI kills it.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            m.request_within(body, Some(m.next), Duration::from_millis(120)),
+        )
+        .await
+        .expect("request_within must respect its own timeout");
+        assert!(matches!(result, Err(McpError::Timeout)));
         m.close().await;
         let methods = tokio::time::timeout(Duration::from_secs(5), task)
             .await
