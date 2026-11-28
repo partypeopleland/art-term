@@ -1,6 +1,8 @@
-//! Standalone encrypted desktop catalog. Host-only operations keep the opaque
-//! desktop extension byte-for-value, including data from a newer app version.
-use super::{read_source, HostStore};
+//! Standalone encrypted desktop catalog. Schema-6 `[[desktops]]` records
+//! decode into a strict DTO at load — unknown fields, non-canonical UUIDs
+//! and unauthenticatable tokens fail fast — and are re-encoded canonically
+//! on every save together with the Host connections.
+use super::{fingerprint, read_source, HostStore};
 use crate::openab::api::ApiError;
 use crate::{
     model::{is_canonical_uuid, validate_profile_name, DesktopProfile, DesktopSnapshot},
@@ -179,9 +181,6 @@ impl HostStore {
             token_ciphertext: self.cipher.seal(&secret, &desktop_context(&profile))?,
             profile: profile.clone(),
         };
-        if desktops.is_empty() {
-            self.backup_before_desktops()?;
-        }
         if let Some(i) = index {
             desktops[i] = item;
         } else {
@@ -205,10 +204,20 @@ impl HostStore {
         candidate.desktops = desktops;
         self.save(&mut guard, candidate)
     }
-    pub(super) fn backup_before_desktops(&self) -> Result<(), ApiError> {
+    /// One-time snapshot of the pre-desktop catalog, invoked from `save`
+    /// only after the candidate validated and serialized. `expected` is
+    /// the fingerprint `ensure_source` already verified, so a concurrent
+    /// external edit aborts before the backup is written.
+    pub(super) fn backup_before_desktops(
+        &self,
+        expected: &Option<Vec<u8>>,
+    ) -> Result<(), ApiError> {
         let Some(bytes) = read_source(&self.path)? else {
             return Ok(());
         };
+        if fingerprint(Some(&bytes)) != *expected {
+            return Err(ApiError::StateChanged);
+        }
         let backup = self.path.with_file_name("connections.pre-desktops.toml");
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);

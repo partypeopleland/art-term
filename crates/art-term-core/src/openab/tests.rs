@@ -34,6 +34,17 @@ impl CredentialCipher for FixtureCipher {
         Ok(secret)
     }
 }
+/// Test-only cipher whose sealed output is large enough to push an
+/// otherwise valid catalog over the on-disk size bound.
+struct OversizeCipher;
+impl CredentialCipher for OversizeCipher {
+    fn seal(&self, _secret: &Secret, _ctx: &CredentialContext) -> Result<Vec<u8>, SecretError> {
+        Ok(vec![0x5a; 9000])
+    }
+    fn unseal(&self, _bytes: &[u8], _ctx: &CredentialContext) -> Result<Secret, SecretError> {
+        Err(SecretError::Storage)
+    }
+}
 fn secret() -> Secret {
     Secret::new("fixture-operator-credential".into()).unwrap()
 }
@@ -1786,7 +1797,10 @@ fn standalone_desktop_rejects_plaintext_or_malformed_schema6_records() {
     let path = dir.path().join("connections.toml");
     std::fs::write(&path, "schema_version = 6\nconnections = []\n[[desktops]]\nid = 'broken'\ntoken = 'must-not-be-accepted'\n").unwrap();
     assert!(
-        HostStore::load(path, Arc::new(FixtureCipher)).is_err(),
+        matches!(
+            HostStore::load(path, Arc::new(FixtureCipher)),
+            Err(ApiError::Protocol)
+        ),
         "load must fail fast on unvalidated plaintext/unknown schema-6 records"
     );
 }
@@ -1819,28 +1833,18 @@ fn corrupt_desktop_ciphertext_fails_load() {
     assert!(HostStore::load(path, Arc::new(FixtureCipher)).is_err());
 }
 
-#[cfg(unix)]
 #[test]
 fn persist_io_failure_reports_storage_not_state_changed() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("connections.toml");
+    // A missing parent directory makes the atomic temp-file create fail
+    // deterministically for every runner (unlike permission bits, which
+    // privileged runners bypass) — an OS error that must surface as
+    // Storage rather than StateChanged.
+    let path = dir.path().join("missing").join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
-    let host = store
-        .add("Fixture".into(), "https://example.test/".into(), secret())
-        .unwrap();
-    // A read-only parent makes the atomic temp-file create fail — an OS
-    // error, which must surface as Storage rather than StateChanged.
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let result = store.update(
-        &host.id,
-        host.revision,
-        "Renamed".into(),
-        host.base_url.clone(),
-        None,
-    );
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(result.unwrap_err(), ApiError::Storage);
+    let result = store.add("Fixture".into(), "https://example.test/".into(), secret());
+    assert!(matches!(result, Err(ApiError::Storage)));
+    assert!(!path.exists());
 }
 
 #[test]
@@ -2098,15 +2102,39 @@ fn persisted_padded_display_name_is_rejected_on_load() {
 fn desktop_noncanonical_uuid_spelling_fails_load() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
+    // Seal a VALID token against the uppercase spelling so the credential
+    // itself authenticates: only the canonical-UUID check can reject it.
     // The uppercase spelling is not the canonical form `Uuid::to_string`
     // produces; since the id is credential-AAD material, load rejects it
     // instead of silently keeping an unreadable spelling on disk.
+    let id = "3F6B1C2E-8A4D-4E5F-9B7C-0D1E2F3A4B5C";
+    let token = FixtureCipher
+        .seal(
+            &secret(),
+            &CredentialContext {
+                schema: 2,
+                host_id: format!("instance-mcp:{id}"),
+                origin: "https://desk.example/mcp".into(),
+                revision: 1,
+            },
+        )
+        .unwrap();
+    let ciphertext = token
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     std::fs::write(
         &path,
-        "schema_version = 6\nconnections = []\n[[desktops]]\nid = \"3F6B1C2E-8A4D-4E5F-9B7C-0D1E2F3A4B5C\"\nrevision = 1\nname = \"Desk\"\nmcpUrl = \"https://desk.example/mcp\"\ntokenPresent = true\ntoken_ciphertext = [1, 2, 3]\n",
+        format!(
+            "schema_version = 6\nconnections = []\n[[desktops]]\nid = \"{id}\"\nrevision = 1\nname = \"Desk\"\nmcp_url = \"https://desk.example/mcp\"\ntoken_ciphertext = [{ciphertext}]\n"
+        ),
     )
     .unwrap();
-    assert!(HostStore::load(path, Arc::new(FixtureCipher)).is_err());
+    assert!(matches!(
+        HostStore::load(path, Arc::new(FixtureCipher)),
+        Err(ApiError::Protocol)
+    ));
 }
 
 #[test]
@@ -2341,4 +2369,64 @@ fn screen_order_preserves_tokens_and_export_order() {
     assert!(store
         .reorder_connections(ConnectionKind::Screen, &after, &before)
         .is_err());
+}
+
+#[test]
+fn rejected_first_screen_import_never_consumes_the_desktop_backup() {
+    use super::profiles::{ImportAction, ImportSelection};
+    use super::transfer::{Payload, ScreenEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("connections.toml");
+    let store = HostStore::load(path.clone(), Arc::new(OversizeCipher)).unwrap();
+    store
+        .add("Host".into(), "https://host.test".into(), secret())
+        .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    // Enough sealed tokens to push the fully validated catalog over
+    // MAX_FILE, so save() must fail with Capacity.
+    let payload = Payload {
+        entries: Vec::new(),
+        desktops: (0..40)
+            .map(|i| ScreenEntry {
+                name: format!("S{i}"),
+                mcp_url: format!("https://screen-{i}.test/mcp"),
+                token: Some(secret()),
+            })
+            .collect(),
+    };
+    let preview = store.preview_import(payload).unwrap();
+    let choices: Vec<_> = preview
+        .entries
+        .iter()
+        .map(|e| ImportSelection {
+            key: e.key.clone(),
+            action: ImportAction::Add,
+            credential: None,
+        })
+        .collect();
+    assert!(matches!(
+        store.apply_import(preview, choices),
+        Err(ApiError::Capacity)
+    ));
+    // A rejected import leaves the catalog AND the one-time migration
+    // backup untouched, so a later valid import can still snapshot it.
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!dir.path().join("connections.pre-desktops.toml").exists());
+    assert!(store.desktops().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_catalog_path_reports_storage_not_state_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("real.toml");
+    std::fs::write(&target, "connections = []").unwrap();
+    let link = dir.path().join("link.toml");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // A symlinked catalog path is an OS-level hazard → Storage, matching
+    // the Windows reparse-point classification, never StateChanged.
+    assert!(matches!(
+        HostStore::load(link, Arc::new(FixtureCipher)),
+        Err(ApiError::Storage)
+    ));
 }

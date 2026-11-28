@@ -344,7 +344,6 @@ impl HostStore {
         let has_screens = !preview.payload.desktops.is_empty();
         if has_screens {
             let mut desktops = guard.desktops.clone();
-            let had_desktops = !desktops.is_empty();
             for (mut entry, info) in preview.payload.desktops.into_iter().zip(
                 preview
                     .entries
@@ -427,9 +426,8 @@ impl HostStore {
             }
             if result.added + result.updated > 0 {
                 candidate.desktops = desktops;
-                if !had_desktops && !candidate.desktops.is_empty() {
-                    self.backup_before_desktops()?;
-                }
+                // save() writes the one-time pre-desktop backup itself,
+                // only after the candidate validated and serialized.
                 self.save(&mut guard, candidate)?;
             }
         } else if result.added + result.updated > 0 {

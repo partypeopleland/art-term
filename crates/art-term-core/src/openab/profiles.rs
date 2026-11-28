@@ -275,7 +275,9 @@ fn check_path(path: &Path) -> Result<(), ApiError> {
     // Reject symlinks at every existing ancestor and final component.
     for part in path.ancestors() {
         match fs::symlink_metadata(part) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(ApiError::StateChanged),
+            // A symlinked catalog path is an OS-level hazard, not a state
+            // conflict — same classification as Windows reparse points.
+            Ok(meta) if meta.file_type().is_symlink() => return Err(ApiError::Storage),
             Ok(meta) => {
                 #[cfg(windows)]
                 {
@@ -527,8 +529,16 @@ impl HostStore {
         validate_records(&candidate.hosts)?;
         instance_profiles::validate(&candidate.desktops)?;
         let bytes = encode_state(&candidate)?;
-        // persist_bytes re-checks the path and fingerprint after staging
-        // the temp file, so an external change still aborts the replace.
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(ApiError::Capacity);
+        }
+        // The one-time pre-desktop migration snapshot is written only
+        // after the candidate fully validated, serialized and passed the
+        // size check, so a rejected save never consumes it. persist_bytes
+        // still re-checks the path and fingerprint before replacing.
+        if guard.desktops.is_empty() && !candidate.desktops.is_empty() {
+            self.backup_before_desktops(&guard.fingerprint)?;
+        }
         self.persist_bytes(&bytes, guard)?;
         let mut next = candidate;
         next.fingerprint = fingerprint(Some(&bytes));
