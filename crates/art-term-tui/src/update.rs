@@ -32,7 +32,10 @@ pub(crate) struct UpdateInstall {
 static INSTALLED_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn installed_version() -> Option<String> {
-    INSTALLED_VERSION.lock().ok().and_then(|guard| guard.clone())
+    INSTALLED_VERSION
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
 }
 
 #[derive(Deserialize)]

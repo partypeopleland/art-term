@@ -68,12 +68,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Rust with Clippy
-        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+      - name: Set up Rust with Clippy and rustfmt
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update && rustup default stable
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-clippy-linux
+
+      - name: Format check
+        run: cargo fmt --all -- --check
 
       - name: Clippy
         run: cargo clippy --locked -p art-term-core -p art-term-tui -- -D warnings
@@ -93,7 +96,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev pkg-config
+            librsvg2-dev libxdo-dev libssl-dev libdbus-1-dev pkg-config
 
       - uses: actions/setup-node@v6
         with:
@@ -112,6 +115,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-gui-linux
+
+      - name: Fetch dependencies and check Android manifests
+        run: |
+          cargo fetch --locked
+          python3 scripts/check-android-manifests.py
+
+      - name: Compile GUI and mobile plugin crates
+        run: |
+          cargo check --locked -p art-term-gui -p tauri-plugin-mobile-vault -p tauri-plugin-mobile-voice -p tauri-plugin-mobile-history --all-targets
 
       - name: Test shared GUI sessions
         run: |

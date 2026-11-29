@@ -154,6 +154,14 @@ jobs:
           npm.cmd --prefix apps/client ci
           if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
 
+      - name: Check Android manifest merge conflicts
+        if: matrix.platform == 'android'
+        run: |
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo fetch failed' }
+          python scripts/check-android-manifests.py
+          if ($LASTEXITCODE -ne 0) { throw 'Android manifest provider merge check failed' }
+
       - name: Build and verify signed Android APK
         if: matrix.platform == 'android'
         env:
