@@ -2,7 +2,7 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="net.missart.artterm.history.HistoryFileProvider"
             android:authorities="net.missart.artterm.history.fileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
