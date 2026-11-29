@@ -14,7 +14,7 @@ art-term 是 [openab-pty](https://github.com/openabdev/openab-pty) 的連線客�
 
 Runtime 須提供 client 信任的 CA 所簽發、仍在有效期內且符合網址的憑證，art-term 一律驗證伺服器憑證，沒有略過驗證的開發模式。使用 IP 網址時，憑證的 Subject Alternative Name（SAN）必須包含該 IP address。一般模式使用程式內建的 CA 清單，將自建 CA 匯入 Windows 或瀏覽器不會自動加入 art-term 的信任清單；自簽或私有 CA 憑證需讓 client 信任其簽發 CA。
 
-Runtime 入口必須提供 TLS，網址須為 `https://`，不能改成 `http://` 或 `ws://`。此規則同時作用於 Runtime 連線與 Screen 的 MCP 連線，以及 Ubuntu 終端機版。保存方式見[連線設定](refarch/connections.md)。
+Runtime 入口必須提供 TLS，網址須為 `https://`，不能改成 `http://` 或 `ws://`；Ubuntu 終端機版同樣要求。Screen 的 MCP 連線另有[原生 MCP 傳輸規則](refarch/desktop.md#原生-mcp-傳輸)：HTTPS 驗證正常 TLS 憑證，HTTP 僅限驗證過的 loopback／Tailnet 位址。保存方式見[連線設定](refarch/connections.md)。
 
 ## 選用功能
 
