@@ -286,11 +286,6 @@ pub struct SessionHandle {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl SessionHandle {
-    /// Shared connector for the `*_development` constructors; removed
-    /// together with them under issue #57.
-    fn development_connector() -> tokio_tungstenite::Connector {
-        tokio_tungstenite::Connector::Rustls(Arc::new(super::dev_tls::config()))
-    }
     #[cfg(any(test, all(debug_assertions, feature = "openab-fixture")))]
     fn fixture_connector(ca_der: &[u8]) -> Result<tokio_tungstenite::Connector, SessionError> {
         let mut roots = rustls::RootCertStore::empty();
@@ -368,24 +363,6 @@ impl SessionHandle {
         local_generation: u64,
     ) -> Result<Self, SessionError> {
         Self::attach_with(host, grant, since, local_generation, None).await
-    }
-    pub async fn attach_development(
-        host: HostSnapshot,
-        grant: SessionGrant,
-        since: u64,
-        local_generation: u64,
-    ) -> Result<Self, SessionError> {
-        let connector = Self::development_connector();
-        Self::attach_with(host, grant, since, local_generation, Some(connector)).await
-    }
-    pub async fn attach_token_development(
-        binding: SessionBinding,
-        token: Secret,
-        since: u64,
-        local_generation: u64,
-    ) -> Result<Self, SessionError> {
-        let connector = Self::development_connector();
-        Self::attach_bound(binding, token, since, local_generation, Some(connector)).await
     }
     /// Reattach with the SAME retained token — official `?since=` resume.
     /// No admin POST happens here; minting a new token (renew) is an

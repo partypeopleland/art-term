@@ -517,95 +517,70 @@ fn tls_snapshot(origin: String) -> super::profiles::HostSnapshot {
     }
 }
 #[test]
-fn development_mode_defaults_off_and_survives_connection_saves() {
-    use super::profiles::{ExportSelection, ImportAction, ImportSelection, TransferKind};
+fn retired_development_mode_key_is_accepted_and_dropped_on_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
+    // Catalogs written while development mode existed still carry the
+    // retired root key; it must keep parsing, be ignored, and disappear
+    // on the next save (issue #57).
+    std::fs::write(
+        &path,
+        concat!(
+            "schema_version = 5\n",
+            "development_mode = true\n",
+            "[[connections]]\n",
+            "id = \"example-host\"\n",
+            "revision = 1\n",
+            "name = \"Example\"\n",
+            "openab_pty_url = \"https://runtime.example.test:8443/\"\n",
+            "category = \"host\"\n",
+        ),
+    )
+    .unwrap();
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
-    assert!(!store.development_mode().unwrap());
-    let host = store
-        .add("Local".into(), "https://127.0.0.1/".into(), secret(), None)
-        .unwrap();
-    assert!(!store.development_mode().unwrap());
-    store.set_development_mode(true).unwrap();
+    let host = store.list().unwrap().remove(0);
+    assert_eq!(host.name, "Example");
     store
         .update(
             &host.id,
             host.revision,
             "Renamed".into(),
-            host.base_url,
+            host.base_url.clone(),
             None,
             None,
         )
         .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("development_mode"));
     let reopened = HostStore::load(path, Arc::new(FixtureCipher)).unwrap();
-    assert!(reopened.development_mode().unwrap());
     assert_eq!(reopened.list().unwrap()[0].name, "Renamed");
-    assert_eq!(
-        reopened.snapshot(&host.id).unwrap().credential.expose(),
-        secret().expose()
-    );
-    let screen = reopened
-        .save_desktop(
-            None,
-            None,
-            "Screen".into(),
-            "https://screen.test/mcp".into(),
-            Some(secret()),
-        )
-        .unwrap();
-    assert!(reopened.development_mode().unwrap());
-    let host = reopened.list().unwrap().remove(0);
-    let payload = reopened
-        .export_snapshot(
-            &[ExportSelection {
-                kind: TransferKind::Host,
-                id: host.id,
-                expected_revision: host.revision,
-            }],
-            true,
-        )
-        .unwrap();
-    let preview = reopened.preview_import(payload).unwrap();
-    let key = preview.entries[0].key.clone();
-    reopened
-        .apply_import(
-            preview,
-            vec![ImportSelection {
-                key,
-                action: ImportAction::Update,
-                credential: None,
-            }],
-        )
-        .unwrap();
-    assert!(reopened.development_mode().unwrap());
-    assert_eq!(reopened.desktops().unwrap(), vec![screen]);
-    reopened.set_development_mode(false).unwrap();
-    assert!(!reopened.development_mode().unwrap());
 }
 
 #[tokio::test]
-async fn development_tls_accepts_local_certificates_over_ip() {
+async fn fixture_tls_accepts_certificates_signed_by_fixture_ca() {
+    let identity = tls_identity("127.0.0.1", false);
+    let ca = identity.ca_der.clone();
     let body = br#"{"sessions":[],"draining":false}"#;
-    let (origin, server) = tls_server(
-        tls_identity("wrong.invalid", true),
-        tls_response(200, body, ""),
-    )
-    .await;
-    let list = AdminClient::with_development_mode(true)
-        .unwrap()
+    let (origin, server) = tls_server(identity, tls_response(200, body, "")).await;
+    let list = AdminClient::tls_fixture(&ca)
         .list(&tls_snapshot(origin))
         .await
         .unwrap();
     assert!(list.sessions.is_empty());
     assert!(!server.await.unwrap().is_empty());
 
-    let (origin, server) =
-        wss_fixture(tls_identity("wrong.invalid", true), vec![wss_notice(0)], 0).await;
-    let handle =
-        super::session::SessionHandle::attach_development(tls_snapshot(origin), wss_grant(), 0, 1)
-            .await
-            .unwrap();
+    let identity = tls_identity("127.0.0.1", false);
+    let ca = identity.ca_der.clone();
+    let (origin, server) = wss_fixture(identity, vec![wss_notice(0)], 0).await;
+    let handle = super::session::SessionHandle::tls_fixture_attach(
+        tls_snapshot(origin),
+        wss_grant(),
+        0,
+        1,
+        &ca,
+    )
+    .await
+    .unwrap();
     handle.shutdown().await;
     server.await.unwrap();
 }
@@ -1702,13 +1677,9 @@ fn single_toml_external_changes_refuse_stale_operations() {
         assert!(matches!(store.snapshot(&p.id), Err(ApiError::StateChanged)));
         assert!(matches!(store.is_current(&p), Err(ApiError::StateChanged)));
         // Every snapshot-backed reader shares the same fingerprint check:
-        // hosts, desktops and the development flag can never drift.
+        // hosts and desktops can never drift.
         assert!(matches!(store.list(), Err(ApiError::StateChanged)));
         assert!(matches!(store.desktops(), Err(ApiError::StateChanged)));
-        assert!(matches!(
-            store.development_mode(),
-            Err(ApiError::StateChanged)
-        ));
         assert!(matches!(
             store.desktop(&screen.id),
             Err(ApiError::StateChanged)
@@ -2809,7 +2780,7 @@ fn remigration_after_removing_all_desktops_keeps_the_original_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("connections.toml");
     let store = HostStore::load(path.clone(), Arc::new(FixtureCipher)).unwrap();
-    store
+    let host = store
         .add("Host".into(), "https://host.test".into(), secret(), None)
         .unwrap();
     let backup = super::profiles::backup_path(&path);
@@ -2827,7 +2798,16 @@ fn remigration_after_removing_all_desktops_keeps_the_original_backup() {
     // an unrelated host-side change moves the catalog bytes forward —
     // the backup must still hold the ORIGINAL pre-desktop snapshot.
     store.delete_desktop(&desktop.id, desktop.revision).unwrap();
-    store.set_development_mode(true).unwrap();
+    store
+        .update(
+            &host.id,
+            host.revision,
+            "Renamed".into(),
+            host.base_url.clone(),
+            None,
+            None,
+        )
+        .unwrap();
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("schema_version = 6"));

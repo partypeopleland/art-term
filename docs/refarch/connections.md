@@ -32,7 +32,7 @@ Windows 請放在可寫目錄。手動修改或刪除檔案前先關閉 App，�
 
 ## 連線與能力
 
-App 新增連線可選 Computers／Agents／Screens；前兩者保存 Host／Agent Runtime 設定，Screen 使用下節獨立模型。Runtime 表單填寫名稱、HTTPS 根網址與管理憑證。最多 64 筆、整檔最多 1 MiB；名稱 1–128 UTF-8 bytes，不含控制字元；管理憑證最多 1024 UTF-8 bytes，不含空白／控制字元。origin（HTTPS 的 scheme、主機及 port 所組成的入口）不重複，不能有帳密、額外路徑、query 或 fragment。憑證驗證預設開啟，Windows／Android 可明確啟用下方的開發模式。
+App 新增連線可選 Computers／Agents／Screens；前兩者保存 Host／Agent Runtime 設定，Screen 使用下節獨立模型。Runtime 表單填寫名稱、HTTPS 根網址與管理憑證。最多 64 筆、整檔最多 1 MiB；名稱 1–128 UTF-8 bytes，不含控制字元；管理憑證最多 1024 UTF-8 bytes，不含空白／控制字元。origin（HTTPS 的 scheme、主機及 port 所組成的入口）不重複，不能有帳密、額外路徑、query 或 fragment。憑證驗證一律開啟，Runtime 伺服器憑證須通過正常 TLS 驗證。
 
 沒有 Screen 時 App 寫出的結構為 schema 5；以下為不含憑證的手寫範例：
 
@@ -60,16 +60,6 @@ Windows 與 Android 的「連線」頁統一列出 Computer、Agent、Screen，�
 
 排序使用原有陣列順序，原子保存前核對目前來源及原本順序，失敗不更動記憶體。只排序，不更新 id、revision 或憑證密文，因此不使現有工作失效。TUI 沿用共用設定順序與顯示名稱，介面重設另行處理。
 
-## Runtime 開發模式
-
-Windows／Android 在 **設定 → 連線設定** 提供 **開發模式：略過伺服器憑證驗證**。這是正式版可用的本機設定，保存於唯一 `connections.toml` 的根欄位 `development_mode`，不是個別 Host 的 profile 欄位。預設與缺少欄位時均為 `false`；透過設定頁保存後，重新開啟 App 仍保留選擇。
-
-關閉時，Runtime HTTPS 與 WSS 使用程式內建的 CA 清單，驗證憑證鏈、網址主機名稱或 IP SAN，以及有效期。它不會因為使用者將自建 CA 匯入 Windows 或瀏覽器就自動信任該 CA。
-
-啟用時，後續 Runtime HTTPS 管理請求，以及新的 WSS attach／同 token 重新 attach，略過伺服器憑證的 CA、名稱與有效期檢查。已建立的 WSS 連線不變，下次 attach 時才套用。傳輸仍使用 HTTPS／WSS；TLS 握手簽章驗證、Runtime 管理憑證與 session token 授權，以及拒絕 redirect／環境 proxy 的規則均保留，不允許 HTTP／WS。連線仍加密，但不驗證伺服器身分，僅供自簽或 LAN IP 開發測試。
-
-此開關不作用於 Screen 的直接 MCP 連線，也未接入 Ubuntu 終端機版；後者目前仍走正常 Runtime 憑證驗證。測試建置的 fixture CA 是另一項機制，會加入指定測試根憑證並保留 TLS 驗證，不等於開發模式。
-
 ## 獨立 Screens 集合
 
 Screen 保存於同一檔案的 `desktops` 集合，欄位是 id、revision、name、mcp_url、token_ciphertext；沒有明文 token 欄位。它不是 category=screen 的 Runtime Host，也不需要 openab-pty URL。全站設定提供新增、編輯、刪除；Main 的 Screens 顯示已保存清單與數量。建立 Host／Shell 不必先有 Screen，刪 Host 也不刪 Screen。
@@ -91,6 +81,8 @@ MCP URL 的路徑固定為 `/mcp`（例如虛構的 `https://screen.example.test
 有界接受 schema 2／3／4 的既有非秘密 TOML，轉為同一連線模型、revision 1、缺少憑證；啟動不改檔，成功保存時沒有 Screen 寫 schema 5，有 Screen 寫 schema 6。公開空設定與虛構範例仍是相容的 schema 4 輸入，檔案位置列於附錄。
 
 v2 仍要求 auto_discover=false 及空 computers／agents；退役 SSH-only 設定只能按既有規則驗證後略過，不恢復 SSH。舊 endpoint.runtime_origin、runtime_agent.origin 及桌面關聯轉為原 HTTPS origin 的 Host／Agent 與 Native runtime-mcp。舊 coding_cli="codex" 只於相容解析轉為明確 CLI 設定。既有設定須同時符合 Host 名稱 byte 數界限，不截斷資料。
+
+舊版曾提供的 Runtime 開發模式（略過伺服器憑證驗證）已移除；TLS 驗證一律啟用。舊檔案若仍含根欄位 `development_mode`，載入時接受並忽略該值，下一次保存時不再寫出；此後一律使用正常憑證驗證。
 
 0.1.17 的 `runtime-hosts-v1.json`、舊 bootstrap marker 與平台金鑰保留但不自動遷移。需要沿用時，先在舊版匯出，再於新版匯入。私有 bootstrap 建置開關已退役，設定時建置會拒絕。Android 不再支援建置時嵌入連線或 `-ConfigPath`；透過 App 新增／匯入即可。
 
