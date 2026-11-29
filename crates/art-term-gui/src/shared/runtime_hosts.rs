@@ -5,6 +5,7 @@ use art_term_core::{
     openab::{
         api::{AdminClient, ApiError},
         profiles::{HostProfile, HostStore},
+        session::SessionError,
     },
     secret::{Secret, SecretError},
 };
@@ -19,6 +20,24 @@ pub struct RuntimeHosts {
     pub fixture_ca: Result<Option<Vec<u8>>, ApiError>,
 }
 impl RuntimeHosts {
+    /// Freshness gate run before EVERY attach attempt: a Host removed or
+    /// edited while a caller waited (grant renewal, recovery backoff)
+    /// must fail `StateChanged` before any connection to the stale
+    /// origin. `is_current` also re-checks the on-disk fingerprint.
+    fn ensure_attach_current(
+        &self,
+        profile: &art_term_core::openab::profiles::HostProfile,
+    ) -> Result<(), SessionError> {
+        if !self
+            .store()
+            .map_err(SessionError::from)?
+            .is_current(profile)
+            .map_err(SessionError::from)?
+        {
+            return Err(SessionError::StateChanged);
+        }
+        Ok(())
+    }
     pub async fn attach(
         &self,
         host: art_term_core::openab::profiles::HostSnapshot,
@@ -29,12 +48,7 @@ impl RuntimeHosts {
         art_term_core::openab::session::SessionHandle,
         art_term_core::openab::session::SessionError,
     > {
-        if self.store()?.development_mode()? {
-            return art_term_core::openab::session::SessionHandle::attach_development(
-                host, grant, since, generation,
-            )
-            .await;
-        }
+        self.ensure_attach_current(&host.profile)?;
         #[cfg(all(debug_assertions, feature = "openab-fixture"))]
         if let Some(ca) = self
             .fixture_ca
@@ -61,12 +75,7 @@ impl RuntimeHosts {
         art_term_core::openab::session::SessionHandle,
         art_term_core::openab::session::SessionError,
     > {
-        if self.store()?.development_mode()? {
-            return art_term_core::openab::session::SessionHandle::attach_token_development(
-                binding, token, since, generation,
-            )
-            .await;
-        }
+        self.ensure_attach_current(&binding.profile)?;
         #[cfg(all(debug_assertions, feature = "openab-fixture"))]
         if let Some(ca) = self
             .fixture_ca
@@ -87,11 +96,7 @@ impl RuntimeHosts {
         self.store.as_ref().map_err(|error| *error)
     }
     pub(crate) fn admin(&self) -> Result<AdminClient, ApiError> {
-        if self.store()?.development_mode()? {
-            AdminClient::with_development_mode(true)
-        } else {
-            self.admin.as_ref().cloned().map_err(|error| *error)
-        }
+        self.admin.as_ref().cloned().map_err(|error| *error)
     }
 }
 
@@ -155,30 +160,6 @@ impl From<ApiError> for HostError {
     }
 }
 type Reply<T> = Result<T, HostError>;
-
-#[tauri::command]
-pub async fn gui_runtime_development_mode(state: State<'_, Arc<RuntimeHosts>>) -> Reply<bool> {
-    let hosts = state.inner().clone();
-    tokio::task::spawn_blocking(move || hosts.store()?.development_mode())
-        .await
-        .map_err(|_| HostError::from(ApiError::StateChanged))?
-        .map_err(Into::into)
-}
-
-#[tauri::command]
-pub async fn gui_runtime_set_development_mode(
-    state: State<'_, Arc<RuntimeHosts>>,
-    enabled: bool,
-) -> Reply<bool> {
-    let hosts = state.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        hosts.store()?.set_development_mode(enabled)?;
-        Ok::<_, ApiError>(enabled)
-    })
-    .await
-    .map_err(|_| HostError::from(ApiError::StateChanged))?
-    .map_err(Into::into)
-}
 
 #[cfg(all(debug_assertions, feature = "openab-fixture"))]
 pub fn load_fixture_ca() -> Result<Option<Vec<u8>>, ApiError> {
@@ -506,5 +487,96 @@ mod tests {
             .unwrap()
             .get("codingCli")
             .is_none());
+    }
+
+    /// Issue #57 review: every attach attempt revalidates the catalog.
+    /// A Host deleted during recovery backoff must stop the retry loop
+    /// with `StateChanged` BEFORE any connection to the stale origin —
+    /// `StateChanged` is terminal in `Recovery::resume`, so exactly two
+    /// attempts run and the second never reaches the network.
+    #[tokio::test]
+    async fn attach_token_stops_recovery_before_stale_origin_connect() {
+        use art_term_core::{
+            openab::session::{Recovery, SessionBinding},
+            secret::{CredentialCipher, CredentialContext},
+        };
+        struct Cipher;
+        impl CredentialCipher for Cipher {
+            fn seal(&self, _: &Secret, _: &CredentialContext) -> Result<Vec<u8>, SecretError> {
+                Ok(vec![1])
+            }
+            fn unseal(&self, _: &[u8], _: &CredentialContext) -> Result<Secret, SecretError> {
+                Secret::new("fictional".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // A retained loopback listener counts real TCP accepts: attempt
+        // 1 connects then fails its TLS handshake when the socket is
+        // dropped (Transport — retried); if the freshness gate were
+        // missing, the stale attempt would connect too and the count
+        // would reach 2.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let accepted = accepted.clone();
+            std::thread::spawn(move || {
+                while let Ok((stream, _)) = listener.accept() {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+        }
+        let store = HostStore::load(dir.path().join("connections.toml"), Arc::new(Cipher)).unwrap();
+        let profile = store
+            .add(
+                "Fixture".into(),
+                format!("https://127.0.0.1:{port}/"),
+                Secret::new("fictional".into()).unwrap(),
+                None,
+            )
+            .unwrap();
+        let hosts = RuntimeHosts {
+            store: Ok(store),
+            admin: Err(ApiError::Storage),
+            #[cfg(all(debug_assertions, feature = "openab-fixture"))]
+            fixture_ca: Ok(None),
+        };
+        let recovery = Recovery::default();
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut attempts = 0u32;
+        let result = recovery
+            .resume(cancel_rx, || {
+                attempts += 1;
+                let attempt = attempts;
+                let binding = SessionBinding {
+                    profile: profile.clone(),
+                    name: "fixture-shell".into(),
+                    generation: 1,
+                };
+                let token = Secret::new("fixture-token".into()).unwrap();
+                let hosts = &hosts;
+                let profile = profile.clone();
+                async move {
+                    if attempt == 2 {
+                        // Another writer removes the Host while the first
+                        // transport failure sits in retry backoff.
+                        hosts
+                            .store()
+                            .unwrap()
+                            .delete(&profile.id, profile.revision)
+                            .unwrap();
+                    }
+                    hosts.attach_token(binding, token, 0, attempt as u64).await
+                }
+            })
+            .await;
+        assert!(matches!(result, Err(SessionError::StateChanged)));
+        assert_eq!(attempts, 2, "stale catalog must stop the retry loop");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the pre-mutation attempt may reach the network"
+        );
     }
 }

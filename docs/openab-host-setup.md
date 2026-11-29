@@ -5,18 +5,16 @@ art-term 是 [openab-pty](https://github.com/openabdev/openab-pty) 的連線客�
 ## 連線前準備
 
 1. 準備已安裝 art-term 的 Windows、Android 或 Ubuntu 裝置，確認可經私人網路連到 Runtime，例如使用 Tailscale。
-2. 取得 Runtime 的 HTTPS 根網址與管理憑證。網址不含額外路徑、query 或 fragment；依下節選擇正常憑證驗證或開發模式。
+2. 取得 Runtime 的 HTTPS 根網址與管理憑證。網址不含額外路徑、query 或 fragment；憑證須通過正常 TLS 驗證，見下節。
 3. 在 art-term 新增 Computer 或 Agent 連線，填入網址與管理憑證，測試連線後選擇 Shell。
 
 目前在 art-term 新建 Shell 另需受控端的私有 tmux 3.6a 與讀頁支援檔，詳見[終端歷史主機準備](refarch/terminal-history.md#主機準備)。這是 art-term 的功能依賴，不能假定官方映像已經備齊；既有 Shell 可繼續連線。連線欄位與限制見[連線設定](refarch/connections.md)。
 
-## 選擇 Runtime 憑證驗證方式
+## Runtime 憑證驗證
 
-正常模式預設驗證伺服器憑證。Runtime 須提供 client 信任的 CA 所簽發、仍在有效期內且符合網址的憑證。使用 IP 網址時，憑證的 Subject Alternative Name（SAN）必須包含該 IP address。一般模式使用程式內建的 CA 清單，將自建 CA 匯入 Windows 或瀏覽器不會自動加入 art-term 的信任清單。
+Runtime 須提供 client 信任的 CA 所簽發、仍在有效期內且符合網址的憑證，art-term 一律驗證伺服器憑證，沒有略過驗證的開發模式。使用 IP 網址時，憑證的 Subject Alternative Name（SAN）必須包含該 IP address。一般模式使用程式內建的 CA 清單，將自建 CA 匯入 Windows 或瀏覽器不會自動加入 art-term 的信任清單；自簽或私有 CA 憑證需讓 client 信任其簽發 CA。
 
-Windows／Android 正式版也提供 **設定 → 連線設定 → 開發模式：略過伺服器憑證驗證**，可供自簽憑證或 LAN IP 的開發環境使用。此設定預設關閉並會保存，變更套用至後續 Runtime 管理請求與新的終端連線。已建立的終端連線不會在途中更換驗證方式，重新連線時才套用。開發模式仍使用 HTTPS／WSS 加密與原有 token 授權，但不驗證伺服器身分，不必另外取得公開 CA 憑證或讓 client 匯入自建 CA。僅供開發測試使用。
-
-Runtime 入口在兩種模式下都必須提供 TLS，網址仍須為 `https://`，不能改成 `http://` 或 `ws://`。此開關只作用於 Windows／Android 的 Runtime 連線，不影響 Screen 的 MCP 憑證驗證；Ubuntu 終端機版目前仍使用正常驗證。保存方式、略過範圍與生效時點見[開發模式設定](refarch/connections.md#runtime-開發模式)。
+Runtime 入口必須提供 TLS，網址須為 `https://`，不能改成 `http://` 或 `ws://`；Ubuntu 終端機版同樣要求。Screen 的 MCP 連線另有[原生 MCP 傳輸規則](refarch/desktop.md#原生-mcp-傳輸)：HTTPS 驗證正常 TLS 憑證，HTTP 僅限驗證過的 loopback／Tailnet 位址。保存方式見[連線設定](refarch/connections.md)。
 
 ## 選用功能
 

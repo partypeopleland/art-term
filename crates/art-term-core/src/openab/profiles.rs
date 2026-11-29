@@ -32,9 +32,6 @@ const DOC_SCHEMA_DESKTOPS: u32 = 6;
 const DOC_SCHEMA_VERSIONS: [i64; 2] = [DOC_SCHEMA_HOSTS as i64, DOC_SCHEMA_DESKTOPS as i64];
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_HOSTS: usize = 64;
-fn is_false(value: &bool) -> bool {
-    !*value
-}
 
 #[derive(Clone)]
 struct Record {
@@ -45,7 +42,11 @@ struct Record {
 #[serde(deny_unknown_fields)]
 struct Document {
     schema_version: u32,
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Retired development-mode flag (issue #57): the TLS-verification
+    /// bypass is gone, but catalogs written while it existed still carry
+    /// this root key. It stays accepted so those files keep parsing; the
+    /// value is ignored and the key is never written again.
+    #[serde(default, skip_serializing)]
     development_mode: bool,
     connections: Vec<DiskConnection>,
     // Schema-6 desktops decode into their strict DTO at load; the
@@ -70,13 +71,12 @@ struct DiskConnection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_ciphertext: Option<Vec<u8>>,
 }
-/// Fully decoded on-disk state: Host records, schema-6 desktop records
-/// and the development flag. Secrets stay sealed until `HostStore::load`
-/// authenticates every ciphertext against its context.
+/// Fully decoded on-disk state: Host records and schema-6 desktop
+/// records. Secrets stay sealed until `HostStore::load` authenticates
+/// every ciphertext against its context.
 struct Decoded {
     hosts: Vec<Record>,
     desktops: Vec<instance_profiles::DesktopRecord>,
-    development_mode: bool,
 }
 fn decode(bytes: &[u8]) -> Result<Decoded, ApiError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ApiError::Protocol)?;
@@ -92,7 +92,6 @@ fn decode(bytes: &[u8]) -> Result<Decoded, ApiError> {
         return Ok(Decoded {
             hosts: Vec::new(),
             desktops: Vec::new(),
-            development_mode: false,
         });
     }
     if table
@@ -101,6 +100,9 @@ fn decode(bytes: &[u8]) -> Result<Decoded, ApiError> {
         .is_some_and(|version| DOC_SCHEMA_VERSIONS.contains(&version))
     {
         let doc: Document = toml::from_str(text).map_err(|_| ApiError::Protocol)?;
+        // `development_mode` is retired: parsed for compatibility, never
+        // read — production TLS validation no longer has an opt-out.
+        let _ = doc.development_mode;
         if doc.desktops.is_some() && doc.schema_version != DOC_SCHEMA_DESKTOPS {
             return Err(ApiError::Protocol);
         }
@@ -136,11 +138,7 @@ fn decode(bytes: &[u8]) -> Result<Decoded, ApiError> {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(Decoded {
-            hosts,
-            desktops,
-            development_mode: doc.development_mode,
-        });
+        return Ok(Decoded { hosts, desktops });
     }
     let legacy = crate::legacy_connections::parse(text).map_err(|_| ApiError::Protocol)?;
     Ok(Decoded {
@@ -160,7 +158,6 @@ fn decode(bytes: &[u8]) -> Result<Decoded, ApiError> {
             })
             .collect(),
         desktops: Vec::new(),
-        development_mode: false,
     })
 }
 /// One canonical serialization of the whole validated state — schema 6
@@ -201,9 +198,11 @@ fn encode_state(state: &StoreState) -> Result<Vec<u8>, ApiError> {
         } else {
             DOC_SCHEMA_DESKTOPS
         },
-        development_mode: state.development_mode,
         connections,
         desktops,
+        // `development_mode` stays at its serde default: the retired key
+        // is never serialized back into the catalog.
+        development_mode: false,
     })
     .map(String::into_bytes)
     .map_err(|_| ApiError::Protocol)
@@ -632,13 +631,12 @@ fn check_path(path: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 /// Single in-memory snapshot under one lock: Host records, schema-6
-/// desktop records, the development flag and the on-disk fingerprint
-/// always move together, so readers never observe a torn state.
+/// desktop records and the on-disk fingerprint always move together, so
+/// readers never observe a torn state.
 #[derive(Clone)]
 struct StoreState {
     hosts: Vec<Record>,
     desktops: Vec<instance_profiles::DesktopRecord>,
-    development_mode: bool,
     fingerprint: Option<Vec<u8>>,
 }
 pub struct HostStore {
@@ -653,18 +651,6 @@ pub struct HostStore {
 #[cfg(test)]
 type PersistFault = Box<dyn FnOnce() -> Result<(), ApiError> + Send>;
 impl HostStore {
-    pub fn development_mode(&self) -> Result<bool, ApiError> {
-        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source(&state)?;
-        Ok(state.development_mode)
-    }
-    pub fn set_development_mode(&self, enabled: bool) -> Result<(), ApiError> {
-        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source(&guard)?;
-        let mut candidate = guard.clone();
-        candidate.development_mode = enabled;
-        self.save(&mut guard, candidate)
-    }
     /// Startup is fail-fast: every Host credential AND every schema-6
     /// desktop token is decoded, validated and unsealed here, so a
     /// corrupt catalog surfaces at load instead of at first use.
@@ -678,7 +664,6 @@ impl HostStore {
             None => Decoded {
                 hosts: Vec::new(),
                 desktops: Vec::new(),
-                development_mode: false,
             },
         };
         validate_records(&decoded.hosts)?;
@@ -702,7 +687,6 @@ impl HostStore {
             state: Mutex::new(StoreState {
                 hosts: decoded.hosts,
                 desktops: decoded.desktops,
-                development_mode: decoded.development_mode,
                 fingerprint: fingerprint(bytes.as_deref()),
             }),
             #[cfg(test)]
