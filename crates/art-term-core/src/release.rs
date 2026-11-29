@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const REPOSITORY: &str = "partypeopleland/art-term";
+pub(crate) const REPOSITORY: &str = "partypeopleland/art-term";
 pub const LATEST_JSON_NAME: &str = "latest.json";
 pub const SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
 const API_BASE: &str = "https://api.github.com";
@@ -92,7 +92,6 @@ pub enum UpdateStatus {
         current: ReleaseVersion,
         latest: ReleaseVersion,
         release: LatestRelease,
-        assets: Vec<ReleaseAsset>,
     },
 }
 
@@ -163,7 +162,7 @@ impl ReleaseClient {
         Ok(Self { http })
     }
 
-    pub async fn latest_release(&self) -> Result<LatestRelease, ReleaseError> {
+    pub(crate) async fn latest_release(&self) -> Result<LatestRelease, ReleaseError> {
         let response = self
             .http
             .get(format!("{API_BASE}/repos/{REPOSITORY}/releases/latest"))
@@ -197,7 +196,9 @@ impl ReleaseClient {
                 latest: release.version,
             }),
             Ordering::Greater => {
-                let mut assets = Vec::new();
+                // Every required asset must exist and fit the bound before
+                // the update is offered; `check_for_update` callers fetch
+                // them later through `release.asset(name)`.
                 for name in required_assets(&release.version) {
                     let asset = release
                         .asset(&name)
@@ -207,13 +208,11 @@ impl ReleaseClient {
                             limit: MAX_ASSET_BYTES,
                         });
                     }
-                    assets.push(asset.clone());
                 }
                 Ok(UpdateStatus::Available {
                     current,
                     latest: release.version.clone(),
                     release,
-                    assets,
                 })
             }
         }
@@ -311,12 +310,6 @@ impl ReleaseClient {
     }
 }
 
-impl Default for ReleaseClient {
-    fn default() -> Self {
-        Self::new().expect("reqwest client should build with rustls")
-    }
-}
-
 async fn staging_dir(dest: &Path) -> Result<tempfile::TempDir, ReleaseError> {
     let file_name = dest
         .file_name()
@@ -390,7 +383,7 @@ fn valid_download_url(raw: &str) -> bool {
         && url.port().is_none()
         && url
             .path()
-            .starts_with("/partypeopleland/art-term/releases/download/")
+            .starts_with(&format!("/{REPOSITORY}/releases/download/"))
 }
 
 fn parse_sha256_sums(text: &str) -> Result<HashMap<String, String>, ReleaseError> {

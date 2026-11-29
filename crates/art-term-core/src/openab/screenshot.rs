@@ -6,9 +6,13 @@
 //! nonce markers, and the Shell is deleted on success, error, or cancel.
 //! The work Shell is never touched and no MCP credential crosses the PTY —
 //! the launcher reads the host-side protected settings itself.
+//!
+//! Shell lifecycle (mark/create/attach/delete) lives in `super::ephemeral`;
+//! tools-broker control lives in `super::broker`.
 
 use super::{
-    api::{AdminClient, SessionGrant},
+    api::AdminClient,
+    ephemeral::{EphemeralShell, ShellOwnership},
     profiles::HostSnapshot,
     session::{OutputEvent, SessionBinding, SessionError, SessionHandle},
 };
@@ -16,31 +20,16 @@ use crate::secret::Secret;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-/// Reserved App-owned Shell name prefix (`mcshot-` + 24 lowercase hex ≤ 32).
-pub const SHELL_PREFIX: &str = "mcshot-";
 /// Fixed launcher contract shared with the host installer. The nonce is a
 /// framing tag, never a credential; the command line itself contains no
 /// marker text, so a PTY echo can never forge one.
 const LAUNCHER: &str = "python3 \"$HOME/.local/share/art-term/openab-pty/preview.py\"";
 /// Total PTY output bound for one operation (contract: ≤ 16 MiB).
 const STREAM_LIMIT: usize = 16 * 1024 * 1024;
-/// One bounded deadline for the whole create→attach→collect operation.
+/// One absolute deadline covering the whole create→attach→collect
+/// operation; cleanup keeps a separate bounded budget.
 const OPERATION_DEADLINE: Duration = Duration::from_secs(60);
-/// One bounded DELETE attempt; cleanup failure keeps the name owned.
-const CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
 
-/// `mcshot-` + 24 random hex — a valid `[a-z0-9-]{1,32}` name.
-pub fn new_shell_name() -> String {
-    let raw = uuid::Uuid::new_v4().simple().to_string();
-    format!("{SHELL_PREFIX}{}", &raw[..24])
-}
-fn new_nonce() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
-}
-/// Name format only. Ownership and visibility require an explicit registry entry.
-pub fn is_preview_name(name: &str) -> bool {
-    name.starts_with(SHELL_PREFIX)
-}
 fn launcher_command(action: &str, nonce: &str) -> String {
     format!("{LAUNCHER} {action} {nonce}\n")
 }
@@ -59,15 +48,6 @@ impl Mode {
     }
 }
 
-/// App-side ownership registry. A marked name is hidden from the
-/// selectable session list; `unmark` runs only after a confirmed DELETE.
-/// A failed cleanup leaves the mark so the name stays owned and retryable
-/// instead of being silently forgotten.
-pub trait ShellOwnership: Send + Sync {
-    fn mark(&self, name: &str) -> Result<(), SessionError>;
-    fn unmark(&self, name: &str);
-}
-
 /// A validated helper screenshot: same contract as the retired admin path —
 /// `image_base64` is the exact wire payload proven to decode to `bytes`.
 #[derive(Debug)]
@@ -76,56 +56,6 @@ pub struct ShotImage {
     pub image_base64: String,
     pub width: u32,
     pub height: u32,
-}
-
-/// Bounded cleanup of exactly the Shell this module created — never any
-/// other session. Armed until a DELETE succeeds; on in-scope exits it runs
-/// inline, and if the `run` future itself is dropped the armed guard still
-/// spawns one bounded attempt on the current runtime.
-struct Cleanup {
-    api: AdminClient,
-    host: Option<HostSnapshot>,
-    name: String,
-    ownership: Arc<dyn ShellOwnership>,
-    done: bool,
-}
-impl Cleanup {
-    async fn delete_once(&mut self) {
-        let Some(host) = self.host.as_ref() else {
-            return;
-        };
-        if matches!(
-            tokio::time::timeout(CLEANUP_DEADLINE, self.api.delete(host, &self.name)).await,
-            Ok(Ok(())) | Ok(Err(super::api::ApiError::SessionMissing))
-        ) {
-            self.ownership.unmark(&self.name);
-            self.done = true;
-            self.host = None;
-        }
-    }
-}
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        let Some(host) = self.host.take() else {
-            return;
-        };
-        let api = self.api.clone();
-        let name = self.name.clone();
-        let ownership = self.ownership.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if matches!(
-                    tokio::time::timeout(CLEANUP_DEADLINE, api.delete(&host, &name)).await,
-                    Ok(Ok(())) | Ok(Err(super::api::ApiError::SessionMissing))
-                ) {
-                    ownership.unmark(&name);
-                }
-            });
-        }
-    }
 }
 
 /// One preview operation: create the owned Shell, attach with its minted
@@ -147,179 +77,30 @@ where
     F: FnOnce(SessionBinding, Secret, u64, u64) -> Fut,
     Fut: std::future::Future<Output = Result<SessionHandle, SessionError>>,
 {
-    let name = new_shell_name();
-    ownership.mark(&name)?;
-    let mut cleanup = Cleanup {
-        api: api.clone(),
-        host: Some(host),
-        name,
-        ownership,
-        done: false,
-    };
-    let operation = tokio::time::timeout(OPERATION_DEADLINE, async {
-        let host = cleanup.host.as_ref().ok_or(SessionError::Internal)?;
-        let grant: SessionGrant = match cleanup.api.create(host, &cleanup.name).await {
-            Ok(grant) => grant,
-            Err(super::api::ApiError::StateChanged) => {
-                // Explicit conflict proves this call did not create the existing Shell.
-                cleanup.ownership.unmark(&cleanup.name);
-                cleanup.done = true;
-                return Err(SessionError::StateChanged);
+    // One absolute deadline covers create→attach→collect; cleanup keeps
+    // its own bounded budget inside `EphemeralShell`/`close`.
+    let deadline = tokio::time::Instant::now() + OPERATION_DEADLINE;
+    let shell =
+        EphemeralShell::open(api, host, ownership, attach, deadline, Some(&mut cancel)).await?;
+    let collected = {
+        let handle = shell.handle().ok_or(SessionError::Internal)?;
+        let collecting = collect(handle, mode);
+        tokio::pin!(collecting);
+        tokio::select! { biased;
+            _ = cancel.changed() => Err(SessionError::Cancelled),
+            result = tokio::time::timeout_at(deadline, &mut collecting) => {
+                result.unwrap_or(Err(SessionError::Timeout))
             }
-            Err(error) => return Err(SessionError::from(error)),
-        };
-        let binding = SessionBinding::from_grant(host.profile.clone(), &grant)?;
-        let handle = attach(binding, grant.token, 0, 1).await?;
-        handle.preview_flow();
-        let collected = collect(&handle, mode).await;
-        handle.shutdown().await;
-        collected
-    });
-    let result = tokio::select! { biased;
-        _ = cancel.changed() => Err(SessionError::Cancelled),
-        result = operation => result.unwrap_or(Err(SessionError::Timeout)),
+        }
     };
-    let _ = cleanup.delete_once().await;
-    result
-}
-
-/// Sensitive configure exchange on an exec-only, App-owned temporary Shell.
-/// No secret is sent before the receiver has disabled PTY echo/canonical mode.
-pub async fn configure<F, Fut>(
-    api: &AdminClient,
-    host: HostSnapshot,
-    binding: &str,
-    payload: zeroize::Zeroizing<String>,
-    ownership: Arc<dyn ShellOwnership>,
-    mut cancel: watch::Receiver<u64>,
-    attach: F,
-) -> Result<serde_json::Value, SessionError>
-where
-    F: FnOnce(SessionBinding, Secret, u64, u64) -> Fut,
-    Fut: std::future::Future<Output = Result<SessionHandle, SessionError>>,
-{
-    use base64::Engine;
-    validate_binding(binding)?;
-    let name = new_shell_name();
-    ownership.mark(&name)?;
-    let mut cleanup = Cleanup {
-        api: api.clone(),
-        host: Some(host),
-        name,
-        ownership,
-        done: false,
-    };
-    let operation = async {
-        let host = cleanup.host.as_ref().ok_or(SessionError::Internal)?;
-        let grant = match api.create(host, &cleanup.name).await {
-            Ok(g) => g,
-            Err(super::api::ApiError::StateChanged) => {
-                cleanup.ownership.unmark(&cleanup.name);
-                cleanup.done = true;
-                return Err(SessionError::StateChanged);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let handle = attach(
-            SessionBinding::from_grant(host.profile.clone(), &grant)?,
-            grant.token,
-            0,
-            1,
-        )
-        .await?;
-        handle.preview_flow();
-        let exchange = async {
-            let nonce = new_nonce();
-            let command = format!("exec python3 \"$HOME/.local/share/art-term/tools/instance_bridge.py\" control --binding {binding} --nonce {nonce}\n");
-            handle.write(command.as_bytes())?;
-            let ready = format!("ARTTERM_TOOLS_READY:{nonce}");
-            let result = format!("ARTTERM_TOOLS_RESULT:{nonce}:");
-            let encoded = zeroize::Zeroizing::new(
-                base64::engine::general_purpose::STANDARD.encode(payload.as_bytes()),
-            );
-            if encoded.len() > 16384 {
-                return Err(SessionError::Capacity);
-            }
-            let mut buffer = Vec::new();
-            let mut offset = 0;
-            let mut sent = false;
-            loop {
-                let poll = handle.poll()?;
-                let mut answer = None;
-                for event in poll.events {
-                    match event {
-                        OutputEvent::Bytes {
-                            bytes, start, end, ..
-                        } => {
-                            if start != offset || end != start + bytes.len() as u64 {
-                                return Err(SessionError::Protocol);
-                            }
-                            offset = end;
-                            buffer.extend_from_slice(&bytes);
-                            if buffer.len() > 65536 {
-                                return Err(SessionError::Capacity);
-                            }
-                            while let Some(n) = buffer.iter().position(|b| *b == b'\n') {
-                                let line: Vec<_> = buffer.drain(..=n).collect();
-                                let line = std::str::from_utf8(&line)
-                                    .map_err(|_| SessionError::Protocol)?
-                                    .trim_end_matches(['\r', '\n']);
-                                if line == ready && !sent {
-                                    let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(
-                                        encoded.len() + 4,
-                                    ));
-                                    frame.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
-                                    frame.extend_from_slice(encoded.as_bytes());
-                                    handle.write(&frame)?;
-                                    sent = true;
-                                } else if let Some(json) = line.strip_prefix(&result) {
-                                    if !sent {
-                                        return Err(SessionError::Protocol);
-                                    }
-                                    answer = Some(
-                                        serde_json::from_str(json)
-                                            .map_err(|_| SessionError::Protocol)?,
-                                    );
-                                }
-                            }
-                        }
-                        OutputEvent::Gap { .. } => return Err(SessionError::Protocol),
-                        _ => {}
-                    }
-                }
-                if poll.batch_id != 0 {
-                    handle.ack(poll.batch_id, 1)?;
-                }
-                if let Some(answer) = answer {
-                    return Ok(answer);
-                }
-                if let Some(ended) = poll.ended {
-                    return Err(ended);
-                }
-                handle.wait_output().await;
-            }
-        };
-        let result = tokio::time::timeout(Duration::from_secs(10), exchange)
-            .await
-            .map_err(|_| SessionError::Timeout)?;
-        handle.shutdown().await;
-        result
-    };
-    let result = tokio::select! {
-        _ = cancel.changed() => Err(SessionError::Cancelled),
-        r = tokio::time::timeout(OPERATION_DEADLINE, operation) => r.map_err(|_| SessionError::Timeout).and_then(|r| r),
-    };
-    let _ = cleanup.delete_once().await;
-    result
-}
-fn validate_binding(binding: &str) -> Result<(), SessionError> {
-    super::api::validate_session_name(binding).map_err(Into::into)
+    shell.close().await;
+    collected
 }
 
 /// Read bounded framed output until the END marker; any gap, offset jump,
 /// stream end, or cancellation before END discards the whole result.
 async fn collect(handle: &SessionHandle, mode: Mode) -> Result<serde_json::Value, SessionError> {
-    let nonce = new_nonce();
+    let nonce = super::ephemeral::new_nonce();
     let mut framing = Framing::new(&nonce);
     let mut offset = 0u64;
     handle.write(launcher_command(mode.action(), &nonce).as_bytes())?;
@@ -482,7 +263,7 @@ pub async fn decode_screenshot(json: serde_json::Value) -> Result<ShotImage, Ses
         return Err(SessionError::Protocol);
     }
     Ok(ShotImage {
-        mime: image.mime,
+        mime: image.mime.as_str().to_owned(),
         image_base64: wire,
         width: image.width,
         height: image.height,
@@ -499,16 +280,17 @@ pub fn decode_status(json: &serde_json::Value) -> Result<bool, SessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openab::ephemeral as eph;
     #[test]
     fn owned_names_and_launcher_match_the_fixed_contract() {
         for _ in 0..64 {
-            let name = new_shell_name();
-            assert_eq!(name.len(), SHELL_PREFIX.len() + 24);
-            assert!(is_preview_name(&name));
+            let name = eph::new_shell_name();
+            assert_eq!(name.len(), eph::SHELL_PREFIX.len() + 24);
+            assert!(eph::is_preview_name(&name));
             assert!(super::super::api::validate_session_name(&name).is_ok());
         }
-        assert!(!is_preview_name("work-shell"));
-        let nonce = new_nonce();
+        assert!(!eph::is_preview_name("work-shell"));
+        let nonce = eph::new_nonce();
         assert_eq!(nonce.len(), 32);
         assert!(nonce
             .bytes()

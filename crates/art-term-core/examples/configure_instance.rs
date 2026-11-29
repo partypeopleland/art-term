@@ -3,11 +3,13 @@
 #[tokio::main]
 async fn main() {
     use art_term_core::{
+        instance_mcp::DesktopProfile,
         openab::{
             api::AdminClient,
+            broker::{self, BrokerCommand, BrokerTarget},
             profiles::{HostProfile, HostSnapshot},
-            screenshot::{self, ShellOwnership},
             session::SessionHandle,
+            ShellOwnership,
         },
         secret::Secret,
     };
@@ -42,11 +44,40 @@ async fn main() {
         };
         let owned = Arc::new(Owned(Mutex::new(vec![])));
         let (_cancel, cancel) = tokio::sync::watch::channel(0);
-        let reply = screenshot::configure(
+        let payload = &v["payload"];
+        let snapshot = if payload["op"] == "configure" {
+            Some(art_term_core::instance_mcp::DesktopSnapshot {
+                profile: DesktopProfile {
+                    id: payload["id"].as_str().unwrap().into(),
+                    revision: payload["revision"].as_u64().unwrap(),
+                    name: payload["name"].as_str().unwrap().into(),
+                    mcp_url: payload["url"].as_str().unwrap().into(),
+                    token_present: true,
+                },
+                token: Secret::new(payload["token"].as_str().unwrap().into())?,
+            })
+        } else {
+            None
+        };
+        let verify_targets = (payload["op"] == "verify")
+            .then(|| {
+                serde_json::from_value::<Vec<BrokerTarget>>(payload["expected_targets"].clone())
+            })
+            .transpose()?;
+        let command = match payload["op"].as_str() {
+            Some("configure") => BrokerCommand::Configure(snapshot.as_ref().unwrap()),
+            Some("current") => BrokerCommand::Current,
+            Some("verify") => BrokerCommand::Verify {
+                expected_targets: verify_targets.as_deref().unwrap_or(&[]),
+            },
+            Some("clear") => BrokerCommand::Clear,
+            _ => anyhow::bail!("unsupported broker op"),
+        };
+        let reply = broker::execute(
             &api,
             host,
             v["binding"].as_str().unwrap(),
-            zeroize::Zeroizing::new(v["payload"].to_string()),
+            command,
             owned.clone(),
             cancel,
             move |b, t, s, g| {
@@ -56,22 +87,9 @@ async fn main() {
         )
         .await?;
         let mut out = serde_json::json!({"result":reply,"owned":owned.0.lock().unwrap().clone()});
-        if v["payload"]["op"] == "configure" {
-            let p = &v["payload"];
-            let shot = art_term_core::instance_mcp::screenshot(
-                art_term_core::instance_mcp::DesktopSnapshot {
-                    profile: art_term_core::instance_mcp::DesktopProfile {
-                        id: p["id"].as_str().unwrap().into(),
-                        revision: 1,
-                        name: p["name"].as_str().unwrap().into(),
-                        mcp_url: p["url"].as_str().unwrap().into(),
-                        token_present: true,
-                    },
-                    token: Secret::new(p["token"].as_str().unwrap().into())?,
-                },
-            )
-            .await?;
-            out["image"] = serde_json::Value::String(shot.image_base64);
+        if let Some(snapshot) = snapshot {
+            let shot = art_term_core::instance_mcp::screenshot(snapshot).await?;
+            out["image"] = serde_json::Value::String(shot.to_base64());
         }
         Ok::<_, anyhow::Error>(out)
     }

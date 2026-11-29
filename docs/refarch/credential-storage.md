@@ -47,7 +47,7 @@ Android 的 marker 記錄 operator key 曾經使用過，並不保存金鑰。�
 | TUI TOML 同目錄 `<filename>.vault-lock` | 程序間互斥；儲存及其 cipher 的所有持有者離開後才釋放 |
 | 使用者在系統選檔器指定的連線 JSON | 含管理憑證時以檔案密碼加密整份內容；不含憑證時為明文設定。自行保管／搬移，不放 Git 或公開文件 |
 
-HostStore 使用同目錄暫存檔及原子替換，revision/context 保護憑證綁定；讀檔／解密失敗保留原資料。保存／取得 snapshot 前核對載入檔案的指紋；檔案被外部修改或刪除時拒絕過期操作，請重啟。Host revision 與匯入預覽的 store snapshot 核對是程序內 compare-and-swap（CAS，狀態仍符合讀取基線才套用）保護；HostStore 本身沒有跨程序 CAS／鎖或 watcher。Windows／Android 仍不能多個 App 同寫；TUI 另以 vault lock 拒絕第二個寫入者。備份前關閉所有使用該設定的程序。
+HostStore 使用同目錄暫存檔及原子替換，revision/context 保護憑證綁定；讀檔／解密失敗保留原資料。保存／取得 snapshot 前核對載入檔案的指紋；檔案被外部修改或刪除時拒絕過期操作，請重啟。Host revision 與匯入預覽的 store snapshot 核對是程序內 compare-and-swap（CAS，狀態仍符合讀取基線才套用）保護；HostStore 另以同目錄共用的 `.art-term-lock/` 內 advisory flock 序列化跨程序寫入（合作式鎖，非強制互斥，同目錄所有連線檔共用一個鎖），無 watcher。Windows／Android 仍不能多個 App 同寫；TUI 另以 vault lock 拒絕第二個寫入者。備份前關閉所有使用該設定的程序。
 
 ## 純終端的帳號金鑰
 
@@ -61,7 +61,7 @@ TUI 不要求啟動或解鎖密碼，也不依賴桌面 keyring 或 D-Bus。首�
 
 ## Screen token 的保存與傳送
 
-獨立 Screen 的 `token_ciphertext` 和 Host 存在同一 TOML，使用相同平台 CredentialCipher、獨立 domain／id／MCP URL／revision 驗證 context。修改同 URL 可保留 token，改 URL 必須重填。新增第一筆 Screen 前，若原檔存在，同目錄建立的私有備份 `connections.pre-desktops.toml` 也包含密文，不是跨裝置可解密的搬移檔；詳見[設定遷移](connections.md#舊設定與版本升級)。
+獨立 Screen 的 `token_ciphertext` 和 Host 存在同一 TOML，使用相同平台 CredentialCipher、獨立 domain／id／MCP URL／revision 驗證 context。修改同 URL 可保留 token，改 URL 必須重填。新增第一筆 Screen 前，若原檔存在，同目錄的私有平面備份 `connections.pre-desktops.toml`（自訂檔名為 `<主檔名>.pre-desktops<副檔名>`，超長時為 `pre-desktops-<雜湊>.toml`）也包含密文，不是跨裝置可解密的搬移檔；詳見[設定遷移](connections.md#舊設定與版本升級)。
 
 App 原生層解密 token 後直接呼叫 MCP，不經 WebView 讀回。使用者明確接入工具時，透過關 echo 的短命 configure Shell 傳給受控端 adapter，只有行程記憶體保存本次 URL／token，不放 command line、環境變數、PTY 回顯或 log。adapter 的 owner-only socket 防其他帳號存取，同 UID 程序仍是信任邊界。
 

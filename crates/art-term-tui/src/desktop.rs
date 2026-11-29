@@ -1,15 +1,18 @@
 use crate::backend::{BackendError, Connector, Result, ScreenSelection};
+#[cfg(test)]
+use art_term_core::instance_mcp::DesktopProfile;
 use art_term_core::{
-    instance_mcp::{DesktopProfile, DesktopSnapshot, Mcp},
-    instance_restore,
+    instance_mcp::{verify_connection, DesktopSnapshot},
     openab::{
         api::{AdminClient, ApiError},
+        broker::{self, BrokerCommand, BrokerStatus},
         profiles::HostStore,
-        screenshot::{self, ShellOwnership},
         session::{SessionBinding, SessionError},
+        ShellOwnership,
     },
 };
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
 use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -19,7 +22,6 @@ use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
 };
-use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopRequest {
@@ -231,10 +233,9 @@ impl Context {
     }
 
     async fn validate_source(&self, snapshot: DesktopSnapshot) -> Result<()> {
-        let mut mcp = Mcp::connect(snapshot)
+        verify_connection(snapshot)
             .await
             .map_err(|_| ApiError::Protocol)?;
-        mcp.close().await;
         Ok(())
     }
 
@@ -253,15 +254,15 @@ impl Context {
         }
         Ok(snapshot)
     }
-    async fn control(&self, payload: Zeroizing<String>) -> Result<Value> {
+    async fn control(&self, command: BrokerCommand<'_>) -> Result<BrokerStatus> {
         self.current_binding().await?;
         let snapshot = self.store.snapshot(&self.binding.profile.id)?;
         let connector = self.connector.clone();
-        let result = screenshot::configure(
+        let result = broker::execute(
             &self.api,
             snapshot,
             &self.binding.name,
-            payload,
+            command,
             self.ownership.clone(),
             self.cancellation.clone(),
             move |binding, token, since, generation| async move {
@@ -272,9 +273,6 @@ impl Context {
         )
         .await?;
         self.current_binding().await?;
-        if result["ok"] != true {
-            return Err(SessionError::Protocol.into());
-        }
         Ok(result)
     }
     async fn execute(
@@ -288,12 +286,11 @@ impl Context {
                 let profile = snapshot.profile.clone();
                 self.validate_source(snapshot).await?;
                 let snapshot = self.screen(&selected)?;
-                let payload = Zeroizing::new(json!({"op":"configure","id":profile.id,"revision":profile.revision,"name":profile.name,"url":profile.mcp_url,"token":snapshot.token.expose()}).to_string());
-                let result = self.control(payload).await;
+                let result = self.control(BrokerCommand::Configure(&snapshot)).await;
                 self.screen(&selected)?;
                 let ready = result
                     .as_ref()
-                    .is_ok_and(|result| tools_confirmed(result, &profile));
+                    .is_ok_and(|status| status.confirms_profile(&profile));
                 Ok((
                     DesktopState::Selected {
                         screen: selected,
@@ -311,38 +308,33 @@ impl Context {
                 ))
             }
             DesktopRequest::Restore => {
-                let status = self
-                    .control(Zeroizing::new("{\"op\":\"current\"}".into()))
-                    .await?;
+                let status = self.control(BrokerCommand::Current).await?;
                 let profiles = self.store.desktops()?;
-                let selected = instance_restore::resolve(&status, &profiles)
-                    .map_err(|_| ApiError::StateChanged)?;
-                let Some(selected) = selected else {
+                let Some(plan) = broker::RestorePlan::resolve(&status, &profiles)
+                    .map_err(|_| ApiError::StateChanged)?
+                else {
                     return Ok((
                         DesktopState::Unselected,
                         Some("此 Shell 尚未設定桌面，請點選「桌面」選擇 Screen。"),
                     ));
                 };
+                let profile = plan.profile().clone();
                 let screen = ScreenSelection {
-                    id: selected.profile.id.clone(),
-                    revision: selected.profile.revision,
+                    id: profile.id.clone(),
+                    revision: profile.revision,
                 };
                 self.validate_source(self.screen(&screen)?).await?;
                 let verified = self
-                    .control(Zeroizing::new(
-                        json!({"op":"verify","expected_targets":selected.broker_targets})
-                            .to_string(),
-                    ))
+                    .control(BrokerCommand::Verify {
+                        expected_targets: plan.expected_targets(),
+                    })
                     .await;
                 let ready = verified
                     .as_ref()
-                    .is_ok_and(|value| verified_targets(value, &status));
-                let current = self
-                    .control(Zeroizing::new("{\"op\":\"current\"}".into()))
-                    .await?;
+                    .is_ok_and(|value| value.matches_verified(&status));
+                let current = self.control(BrokerCommand::Current).await?;
                 let latest = self.screen(&screen)?.profile;
-                selected
-                    .confirm(&current, &latest, 0, 0, *self.closing.borrow())
+                plan.confirm(&current, &latest)
                     .map_err(|_| ApiError::StateChanged)?;
                 Ok((
                     DesktopState::Selected {
@@ -361,10 +353,8 @@ impl Context {
                 ))
             }
             DesktopRequest::Clear => {
-                let result = self
-                    .control(Zeroizing::new("{\"op\":\"clear\"}".into()))
-                    .await?;
-                if !cleared(&result) {
+                let result = self.control(BrokerCommand::Clear).await?;
+                if !result.is_cleared() {
                     return Err(SessionError::Protocol.into());
                 }
                 Ok((
@@ -375,34 +365,6 @@ impl Context {
         }
     }
 }
-fn tools_confirmed(result: &Value, profile: &DesktopProfile) -> bool {
-    let Some(count) = result["adapters"].as_u64().filter(|n| *n > 0) else {
-        return false;
-    };
-    result["ok"] == true
-        && result["targets"].as_array().is_some_and(|targets| {
-            targets.len() as u64 == count
-                && targets.iter().all(|target| {
-                    target["id"] == profile.id
-                        && target["revision"] == profile.revision
-                        && target["generation"].as_u64().is_some_and(|n| n > 0)
-                })
-        })
-}
-fn verified_targets(result: &Value, expected: &Value) -> bool {
-    result["ok"] == true
-        && result["adapters"].as_u64().is_some_and(|n| n > 0)
-        && result["adapters"] == expected["adapters"]
-        && result["targets"] == expected["targets"]
-}
-fn cleared(result: &Value) -> bool {
-    result["ok"] == true
-        && result["targets"].as_array().is_some_and(|targets| {
-            result["adapters"].as_u64() == Some(targets.len() as u64)
-                && targets.iter().all(Value::is_null)
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,41 +377,48 @@ mod tests {
             token_present: true,
         }
     }
+    fn status(raw: serde_json::Value) -> Option<BrokerStatus> {
+        BrokerStatus::parse_status(&raw.to_string()).ok()
+    }
     #[test]
     fn preview_success_and_zero_adapters_never_mean_tools_ready() {
         let p = profile();
-        assert!(!tools_confirmed(
-            &json!({"ok":true,"adapters":0,"targets":[]}),
-            &p
-        ));
+        let confirmed =
+            |raw: serde_json::Value| status(raw).is_some_and(|status| status.confirms_profile(&p));
+        assert!(!confirmed(json!({"ok":true,"adapters":0,"targets":[]})));
         for target in [
             json!({"id":"other","revision":3,"generation":1}),
             json!({"id":"fixture","revision":2,"generation":1}),
             json!({"id":"fixture","revision":3,"generation":0}),
         ] {
-            assert!(!tools_confirmed(
-                &json!({"ok":true,"adapters":1,"targets":[target]}),
-                &p
+            assert!(!confirmed(
+                json!({"ok":true,"adapters":1,"targets":[target]})
             ));
         }
-        assert!(tools_confirmed(
-            &json!({"ok":true,"adapters":1,"targets":[{"id":"fixture","revision":3,"generation":4}]}),
-            &p
+        assert!(confirmed(
+            json!({"ok":true,"adapters":1,"targets":[{"id":"fixture","revision":3,"generation":4}]})
         ));
-        assert!(!tools_confirmed(
-            &json!({"ok":true,"adapters":2,"targets":[{"id":"fixture","revision":3,"generation":4}]}),
-            &p
+        assert!(!confirmed(
+            json!({"ok":true,"adapters":2,"targets":[{"id":"fixture","revision":3,"generation":4}]})
         ));
     }
     #[test]
     fn verify_requires_same_positive_generation_and_clear_requires_all_targets_empty() {
-        let expected = json!({"ok":true,"adapters":1,"targets":[{"id":"fixture","revision":3,"generation":4}]});
-        assert!(verified_targets(&expected, &expected));
-        let newer = json!({"ok":true,"adapters":1,"targets":[{"id":"fixture","revision":3,"generation":5}]});
-        assert!(!verified_targets(&newer, &expected));
-        assert!(!cleared(&expected));
-        assert!(cleared(&json!({"ok":true,"adapters":1,"targets":[null]})));
-        assert!(!cleared(&json!({"ok":true,"adapters":2,"targets":[null]})));
+        let expected = status(json!({"ok":true,"adapters":1,"targets":[{"id":"fixture","revision":3,"generation":4}]})).unwrap();
+        assert!(expected.matches_verified(&expected));
+        let newer = status(json!({"ok":true,"adapters":1,"targets":[{"id":"fixture","revision":3,"generation":5}]})).unwrap();
+        assert!(!newer.matches_verified(&expected));
+        assert!(!expected.is_cleared());
+        assert!(status(json!({"ok":true,"adapters":1,"targets":[null]}))
+            .unwrap()
+            .is_cleared());
+        assert!(
+            status(json!({"ok":true,"adapters":2,"targets":[null,null]}))
+                .unwrap()
+                .is_cleared()
+        );
+        // A target count that disagrees with `adapters` is not a status at all.
+        assert!(status(json!({"ok":true,"adapters":2,"targets":[null]})).is_none());
     }
     #[tokio::test]
     async fn close_signals_cancellation_and_joins_inflight_cleanup() {
@@ -526,6 +495,7 @@ mod tests {
                 "Fixture".into(),
                 "https://fixture.example".into(),
                 Secret::new("fixture-only-token".into()).unwrap(),
+                None,
             )
             .unwrap();
         let (requests, mut receiver) = mpsc::channel(1);

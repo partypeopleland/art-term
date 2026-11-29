@@ -30,6 +30,10 @@ futures-util = { version = "0.3", features = ["sink"] }
 version = "1.8"
 features = ["derive"]
 
+[target.'cfg(unix)'.dependencies.rustix]
+version = "1.1.4"
+features = ["fs"]
+
 [features]
 default = []
 openab-fixture = []

@@ -1,12 +1,11 @@
-//! Standalone encrypted desktop catalog. Host-only operations keep the opaque
-//! desktop extension byte-for-value, including data from a newer app version.
-use super::{
-    check_path, encode, read_source, validate_records, Document, HostStore, Record,
-    DOC_SCHEMA_DESKTOPS, DOC_SCHEMA_HOSTS, MAX_FILE,
-};
+//! Standalone encrypted desktop catalog. Schema-6 `[[desktops]]` records
+//! decode into a strict DTO at load — unknown fields, non-canonical UUIDs
+//! and unauthenticatable tokens fail fast — and are re-encoded canonically
+//! on every save together with the Host connections.
+use super::{fingerprint, read_source, HostStore};
 use crate::openab::api::ApiError;
 use crate::{
-    model::{validate_profile_name, DesktopProfile, DesktopSnapshot},
+    model::{is_canonical_uuid, validate_profile_name, DesktopProfile, DesktopSnapshot},
     secret::{CredentialContext, Secret},
 };
 use serde::{Deserialize, Serialize};
@@ -33,7 +32,7 @@ pub(super) struct DiskDesktop {
     pub token_ciphertext: Vec<u8>,
 }
 impl DiskDesktop {
-    fn into_record(self) -> Result<DesktopRecord, ApiError> {
+    pub(super) fn into_record(self) -> Result<DesktopRecord, ApiError> {
         if self.legacy_token_present == Some(false) {
             return Err(ApiError::Protocol);
         }
@@ -48,7 +47,7 @@ impl DiskDesktop {
             token_ciphertext: self.token_ciphertext,
         })
     }
-    fn from_record(record: &DesktopRecord) -> Self {
+    pub(super) fn from_record(record: &DesktopRecord) -> Self {
         Self {
             id: record.profile.id.clone(),
             revision: record.profile.revision,
@@ -72,7 +71,7 @@ pub(super) fn desktop_context(profile: &DesktopProfile) -> CredentialContext {
         revision: profile.revision,
     }
 }
-fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
+pub(super) fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     if items.len() > 64 {
         return Err(ApiError::Capacity);
     }
@@ -80,10 +79,10 @@ fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     for item in items {
         let p = &item.profile;
         validate_profile_name(&p.name).map_err(|_| ApiError::Protocol)?;
-        // Parse-only UUID check — non-canonical spellings (e.g. uppercase)
-        // are part of the credential AAD and stay readable; strict
-        // canonical enforcement is scheduled for a later phase.
-        if uuid::Uuid::parse_str(&p.id).is_err()
+        // Desktop ids are credential-AAD material: only the canonical
+        // lowercase UUID spelling loads, so hand-edited uppercase ids
+        // fail fast at startup instead of at first Screen use.
+        if !is_canonical_uuid(&p.id)
             || !ids.insert(&p.id)
             || p.revision == 0
             || !p.token_present
@@ -98,45 +97,21 @@ fn validate(items: &[DesktopRecord]) -> Result<(), ApiError> {
     Ok(())
 }
 impl HostStore {
-    pub(super) fn desktop_records(&self) -> Result<Vec<DesktopRecord>, ApiError> {
-        self.ensure_source()?;
-        let Some(bytes) = read_source(&self.path)? else {
-            return Ok(Vec::new());
-        };
-        let value: toml::Value =
-            toml::from_str(std::str::from_utf8(&bytes).map_err(|_| ApiError::Protocol)?)
-                .map_err(|_| ApiError::Protocol)?;
-        let Some(raw) = value.get("desktops") else {
-            return Ok(Vec::new());
-        };
-        if value
-            .get("schema_version")
-            .and_then(toml::Value::as_integer)
-            != Some(i64::from(DOC_SCHEMA_DESKTOPS))
-        {
-            return Err(ApiError::Protocol);
-        }
-        let disks: Vec<DiskDesktop> = raw.clone().try_into().map_err(|_| ApiError::Protocol)?;
-        let records = disks
-            .into_iter()
-            .map(DiskDesktop::into_record)
-            .collect::<Result<Vec<_>, _>>()?;
-        validate(&records)?;
-        Ok(records)
-    }
     pub fn desktops(&self) -> Result<Vec<DesktopProfile>, ApiError> {
-        let _guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        Ok(self
-            .desktop_records()?
-            .into_iter()
-            .map(|item| item.profile)
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        Ok(state
+            .desktops
+            .iter()
+            .map(|item| item.profile.clone())
             .collect())
     }
     pub fn desktop(&self, id: &str) -> Result<DesktopSnapshot, ApiError> {
-        let _guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        let item = self
-            .desktop_records()?
-            .into_iter()
+        let state = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&state)?;
+        let item = state
+            .desktops
+            .iter()
             .find(|item| item.profile.id == id)
             .ok_or(ApiError::StateChanged)?;
         let token = self
@@ -146,7 +121,7 @@ impl HostStore {
             return Err(ApiError::Protocol);
         }
         Ok(DesktopSnapshot {
-            profile: item.profile,
+            profile: item.profile.clone(),
             token,
         })
     }
@@ -160,8 +135,9 @@ impl HostStore {
     ) -> Result<DesktopProfile, ApiError> {
         validate_profile_name(&name).map_err(|_| ApiError::Protocol)?;
         let url = crate::model::canonical_mcp_url(&url).map_err(|_| ApiError::Protocol)?;
-        let records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        let mut desktops = self.desktop_records()?;
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        let mut desktops = guard.desktops.clone();
         let index = match (id, expected_revision) {
             (None, None) => None,
             (Some(id), Some(revision)) => Some(
@@ -205,110 +181,120 @@ impl HostStore {
             token_ciphertext: self.cipher.seal(&secret, &desktop_context(&profile))?,
             profile: profile.clone(),
         };
-        if desktops.is_empty() {
-            self.backup_before_desktops()?;
-        }
         if let Some(i) = index {
             desktops[i] = item;
         } else {
             desktops.push(item);
         }
-        self.save_desktop_records(&records, &desktops)?;
+        let mut candidate = guard.clone();
+        candidate.desktops = desktops;
+        self.save(&mut guard, candidate)?;
         Ok(profile)
     }
     pub fn delete_desktop(&self, id: &str, expected_revision: u64) -> Result<(), ApiError> {
-        let records = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        let mut desktops = self.desktop_records()?;
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        let mut desktops = guard.desktops.clone();
         let index = desktops
             .iter()
             .position(|item| item.profile.id == id && item.profile.revision == expected_revision)
             .ok_or(ApiError::StateChanged)?;
         desktops.remove(index);
-        self.save_desktop_records(&records, &desktops)
+        let mut candidate = guard.clone();
+        candidate.desktops = desktops;
+        self.save(&mut guard, candidate)
     }
-    pub(super) fn save_desktop_records(
+    /// One-time snapshot of the pre-desktop catalog, invoked from `save`
+    /// only after the candidate validated and serialized. `expected` is
+    /// the fingerprint `ensure_source` already verified, so a concurrent
+    /// external edit aborts before the backup is written. First writer
+    /// wins: an existing backup is never overwritten, republished, or
+    /// deleted — after validation it stays untouched even when it holds
+    /// older bytes than the current catalog. The snapshot is the flat
+    /// sibling `<stem>.pre-desktops<.ext>` derived from the catalog's
+    /// canonical identity — the released `connections.pre-desktops.toml`
+    /// contract for the default catalog. Returns whether THIS call
+    /// created the file, so `save` can roll it back when the catalog
+    /// persist fails — the backup may only exist for a catalog that
+    /// actually migrated.
+    pub(super) fn backup_before_desktops(
         &self,
-        records: &[Record],
-        desktops: &[DesktopRecord],
-    ) -> Result<(), ApiError> {
-        let bytes = self.encode_desktop_records(records, desktops)?;
-        self.persist_bytes(&bytes)
-    }
-    pub(super) fn encode_desktop_records(
-        &self,
-        records: &[Record],
-        desktops: &[DesktopRecord],
-    ) -> Result<Vec<u8>, ApiError> {
-        check_path(&self.path)?;
-        self.ensure_source()?;
-        validate_records(records)?;
-        validate(desktops)?;
-        let source = read_source(&self.path)?;
-        let mut document: Document = toml::from_str(
-            std::str::from_utf8(&encode(records, source.as_deref())?)
-                .map_err(|_| ApiError::Protocol)?,
-        )
-        .map_err(|_| ApiError::Protocol)?;
-        document.schema_version = if desktops.is_empty() {
-            DOC_SCHEMA_HOSTS
-        } else {
-            DOC_SCHEMA_DESKTOPS
-        };
-        document.desktops = if desktops.is_empty() {
-            None
-        } else {
-            Some(
-                desktops
-                    .iter()
-                    .map(|record| {
-                        toml::Value::try_from(DiskDesktop::from_record(record))
-                            .map_err(|_| ApiError::Protocol)
-                    })
-                    .collect::<Result<_, _>>()?,
-            )
-        };
-        let bytes = toml::to_string(&document)
-            .map_err(|_| ApiError::Protocol)?
-            .into_bytes();
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(ApiError::Capacity);
-        }
-        Ok(bytes)
-    }
-    pub(super) fn backup_before_desktops(&self) -> Result<(), ApiError> {
+        expected: &Option<Vec<u8>>,
+    ) -> Result<bool, ApiError> {
         let Some(bytes) = read_source(&self.path)? else {
-            return Ok(());
+            return Ok(false);
         };
-        let backup = self.path.with_file_name("connections.pre-desktops.toml");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        if fingerprint(Some(&bytes)) != *expected {
+            return Err(ApiError::StateChanged);
         }
-        match options.open(&backup) {
-            Ok(mut file) => {
-                file.write_all(&bytes).map_err(|_| ApiError::Storage)?;
-                file.sync_all().map_err(|_| ApiError::Storage)?;
+        let backup = super::backup_path(&self.path);
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => {
+                // An existing snapshot is only acceptable as a plain
+                // private file; anything else is left untouched and
+                // rejected. Valid or not, its bytes are never changed.
+                validate_backup_file(&backup)?;
+                Ok(false)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let metadata = fs::symlink_metadata(backup).map_err(|_| ApiError::Storage)?;
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    return Err(ApiError::Storage);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if metadata.permissions().mode() & 0o077 != 0 {
-                        return Err(ApiError::Storage);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let temp = self.stage_backup(&bytes)?;
+                match temp.persist_noclobber(&backup) {
+                    Ok(_) => Ok(true),
+                    // A non-cooperating writer published first; first
+                    // writer wins — keep its file if it is a valid
+                    // private backup, regardless of its content.
+                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        validate_backup_file(&backup)?;
+                        Ok(false)
                     }
+                    Err(_) => Err(ApiError::Storage),
                 }
             }
-            Err(_) => return Err(ApiError::Storage),
+            Err(_) => Err(ApiError::Storage),
         }
-        Ok(())
     }
+    /// Stage the pre-desktop snapshot in a temp file inside the
+    /// catalog's real parent directory (write + fsync, owner-only
+    /// perms); publishing is the caller's `persist_noclobber` onto the
+    /// flat backup path, which requires the temp file to share the
+    /// destination filesystem.
+    fn stage_backup(&self, bytes: &[u8]) -> Result<tempfile::NamedTempFile, ApiError> {
+        let backup = super::backup_path(&self.path);
+        let parent = backup.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
+        temp.write_all(bytes).map_err(|_| ApiError::Storage)?;
+        temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
+        Ok(temp)
+    }
+}
+/// An existing backup must be a regular, non-symlink file with
+/// owner-only permissions (umask may strip owner bits, so e.g. 0400 is
+/// acceptable; group/other access is not) before it is trusted. Only a
+/// single `symlink_metadata` lstat is used — no read — so the check is
+/// atomic with respect to path swaps.
+fn validate_backup_file(path: &std::path::Path) -> Result<(), ApiError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| ApiError::Storage)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(ApiError::Storage);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: symlink_metadata does not follow
+        // the final component, so ANY reparse point — including
+        // non-directory, non-symlink ones — is rejected outright.
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(ApiError::Storage);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(ApiError::Storage);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

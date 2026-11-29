@@ -276,7 +276,6 @@ pub struct SessionHandle {
     /// bounded same-session reattach after a transient drop. Never
     /// serialized into a DTO, a log, or disk.
     token: Option<Secret>,
-    preview_flow: Arc<std::sync::atomic::AtomicBool>,
     output_ready: Arc<tokio::sync::Notify>,
     output_drained: Arc<tokio::sync::Notify>,
     local_generation: u64,
@@ -287,6 +286,11 @@ pub struct SessionHandle {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl SessionHandle {
+    /// Shared connector for the `*_development` constructors; removed
+    /// together with them under issue #57.
+    fn development_connector() -> tokio_tungstenite::Connector {
+        tokio_tungstenite::Connector::Rustls(Arc::new(super::dev_tls::config()))
+    }
     #[cfg(any(test, all(debug_assertions, feature = "openab-fixture")))]
     fn fixture_connector(ca_der: &[u8]) -> Result<tokio_tungstenite::Connector, SessionError> {
         let mut roots = rustls::RootCertStore::empty();
@@ -371,7 +375,7 @@ impl SessionHandle {
         since: u64,
         local_generation: u64,
     ) -> Result<Self, SessionError> {
-        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(super::dev_tls::config()));
+        let connector = Self::development_connector();
         Self::attach_with(host, grant, since, local_generation, Some(connector)).await
     }
     pub async fn attach_token_development(
@@ -380,7 +384,7 @@ impl SessionHandle {
         since: u64,
         local_generation: u64,
     ) -> Result<Self, SessionError> {
-        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(super::dev_tls::config()));
+        let connector = Self::development_connector();
         Self::attach_bound(binding, token, since, local_generation, Some(connector)).await
     }
     /// Reattach with the SAME retained token — official `?since=` resume.
@@ -497,7 +501,6 @@ impl SessionHandle {
         let (commands, rx) = mpsc::channel(COMMAND_CHANNEL);
         let (cancel, cancel_rx) = watch::channel(false);
         let input_bytes = Arc::new(AtomicUsize::new(0));
-        let preview_flow = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let output_ready = Arc::new(tokio::sync::Notify::new());
         let output_drained = Arc::new(tokio::sync::Notify::new());
         let task = tokio::spawn(owner(
@@ -512,7 +515,6 @@ impl SessionHandle {
         Ok(Self {
             binding,
             token: Some(token),
-            preview_flow,
             output_ready,
             output_drained,
             local_generation,
@@ -522,11 +524,6 @@ impl SessionHandle {
             input_bytes,
             task: Some(task),
         })
-    }
-    /// Compatibility switch retained for callers; every terminal now uses
-    /// bounded output backpressure, including work terminals.
-    pub(crate) fn preview_flow(&self) {
-        self.preview_flow.store(true, Ordering::SeqCst);
     }
     pub(crate) async fn wait_output(&self) {
         if self
@@ -672,7 +669,10 @@ impl SessionHandle {
         let result = self
             .commands
             .try_send(Command::Input(input))
-            .map_err(|_| SessionError::Capacity);
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => SessionError::Capacity,
+                mpsc::error::TrySendError::Closed(_) => SessionError::StateChanged,
+            });
         drop(q);
         result
     }
@@ -1102,7 +1102,6 @@ mod tests {
                     generation: 1,
                 },
                 token: Some(Secret::new("a".repeat(64)).unwrap()),
-                preview_flow: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 output_ready: Arc::new(tokio::sync::Notify::new()),
                 output_drained: Arc::new(tokio::sync::Notify::new()),
                 local_generation: 7,
@@ -1265,6 +1264,16 @@ mod tests {
             Err(SessionError::SlowConsumer)
         );
         assert_eq!(q.bytes, OUTPUT_BYTES);
+    }
+    #[test]
+    fn write_distinguishes_full_and_closed_command_channels() {
+        let (handle, rx, _cancel) = handle();
+        for _ in 0..COMMAND_CHANNEL {
+            handle.write(b"x").unwrap();
+        }
+        assert_eq!(handle.write(b"x"), Err(SessionError::Capacity));
+        drop(rx);
+        assert_eq!(handle.write(b"x"), Err(SessionError::StateChanged));
     }
     #[test]
     fn cursor_gap_overlap_and_offset_overflow_remain_byte_exact() {

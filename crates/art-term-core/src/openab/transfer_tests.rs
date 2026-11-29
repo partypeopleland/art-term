@@ -1,6 +1,8 @@
 use super::*;
 use crate::model::DesktopTransport;
-use crate::openab::profiles::{ExportSelection, HostStore, ImportAction, ImportSelection};
+use crate::openab::profiles::{
+    ExportSelection, HostStore, ImportAction, ImportSelection, MatchStatus,
+};
 use crate::secret::{CredentialCipher, CredentialContext, SecretError};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -272,7 +274,7 @@ fn atomic_batch_metadata_reload_stale_and_failure() {
         .remove(0);
     assert_eq!(added.revision, 1);
     let preview = store.preview_import(payload(false)).unwrap();
-    assert_eq!(preview.entries[0].match_status, "duplicate");
+    assert_eq!(preview.entries[0].match_status, MatchStatus::Duplicate);
     let selection = choices(&preview, ImportAction::Update);
     let result = store.apply_import(preview, selection).unwrap();
     assert_eq!(result.profiles[0].id, added.id);
@@ -299,6 +301,7 @@ fn atomic_batch_metadata_reload_stale_and_failure() {
                         "Other".into(),
                         "https://other.test".into(),
                         Secret::new("fake".into()).unwrap(),
+                        None,
                     )
                     .unwrap();
             }
@@ -309,6 +312,7 @@ fn atomic_batch_metadata_reload_stale_and_failure() {
                         current.revision,
                         "Changed".into(),
                         current.base_url,
+                        None,
                         None,
                     )
                     .unwrap();
@@ -340,7 +344,7 @@ fn atomic_batch_metadata_reload_stale_and_failure() {
         .iter()
         .map(|e| ImportSelection {
             key: e.key.clone(),
-            action: if e.match_status == "new" {
+            action: if e.match_status == MatchStatus::New {
                 ImportAction::Add
             } else {
                 ImportAction::Update
@@ -383,17 +387,19 @@ fn unique_origin_capacity_and_supplemental_credentials() {
         .add(
             "Same origin".into(),
             "https://agent.example.test".into(),
-            Secret::new("fake".into()).unwrap()
+            Secret::new("fake".into()).unwrap(),
+            None,
         )
         .is_err());
     let p = store.preview_import(payload(true)).unwrap();
-    assert_eq!(p.entries[0].match_status, "duplicate");
+    assert_eq!(p.entries[0].match_status, MatchStatus::Duplicate);
     for i in 1..64 {
         store
             .add(
                 "Fixture Agent".into(),
                 format!("https://host{i}.test"),
                 Secret::new("fake".into()).unwrap(),
+                None,
             )
             .unwrap();
     }
@@ -517,6 +523,7 @@ fn public_export_never_unseals_and_omits_stored_metadata() {
             "Legacy".into(),
             "https://agent.example.test".into(),
             Secret::new("fictional".into()).unwrap(),
+            None,
         )
         .unwrap();
     let selected = [ExportSelection {
@@ -807,7 +814,7 @@ fn public_screen_add_requires_token_and_duplicate_screen_matching_is_bounded() {
         )
         .unwrap();
     let p = store.preview_import(screen_payload(true, false)).unwrap();
-    assert_eq!(p.entries[0].match_status, "ambiguous");
+    assert_eq!(p.entries[0].match_status, MatchStatus::Ambiguous);
     let s = choices(&p, ImportAction::Update);
     assert!(store.apply_import(p, s).is_err());
     assert_eq!(store.desktops().unwrap().len(), 2);
@@ -865,4 +872,52 @@ fn public_transfer_preserves_optional_chinese_display_name_and_legacy_defaults()
         panic!("legacy public transfer expected")
     };
     assert!(legacy.entries[0].metadata.display_name.is_none());
+}
+
+#[test]
+fn transfer_display_name_trims_within_bound_and_rejects_raw_controls() {
+    // A 24-char raw value that trims into the 20-char bound is accepted
+    // and stored normalized; the raw control-character check runs before
+    // trimming, so padding cannot launder a control character through.
+    let mut padded = payload(false);
+    padded.entries[0].metadata.display_name = Some(format!("  {}  ", "x".repeat(20)));
+    let bytes = encode(padded, None).unwrap();
+    let Decoded::Public(restored) = decode(&bytes).unwrap() else {
+        panic!("public transfer expected")
+    };
+    assert_eq!(
+        restored.entries[0].metadata.display_name.as_deref(),
+        Some("x".repeat(20).as_str())
+    );
+    for bad in ["  x\ny  ", "\tAgent"] {
+        let mut p = payload(false);
+        p.entries[0].metadata.display_name = Some(bad.into());
+        assert!(encode(p, None).is_err(), "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn encrypted_export_requires_every_host_credential_and_screen_token() {
+    let password = || Zeroizing::new("fixture password".into());
+    // A Host entry without its credential is a protocol violation, not
+    // a capacity failure — encryption must never start with a gap.
+    assert!(matches!(
+        encode(payload(false), Some(password())),
+        Err(ApiError::Protocol)
+    ));
+    // Same fence for a Screen entry missing its token while the Host
+    // credential is present.
+    let mut missing_token = screen_payload(true, true);
+    missing_token.desktops[0].token = None;
+    assert!(matches!(
+        encode(missing_token, Some(password())),
+        Err(ApiError::Protocol)
+    ));
+    // And the reverse mix: Screen token present, Host credential absent.
+    let mut missing_credential = screen_payload(true, true);
+    missing_credential.entries[0].credential = None;
+    assert!(matches!(
+        encode(missing_credential, Some(password())),
+        Err(ApiError::Protocol)
+    ));
 }

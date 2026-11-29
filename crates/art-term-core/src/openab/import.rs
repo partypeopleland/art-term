@@ -23,12 +23,30 @@ pub enum TransferKind {
     Host,
     Screen,
 }
+/// How an imported entry matches the local store; serializes as the
+/// same lowercase wire strings the Vue preview already consumes.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchStatus {
+    New,
+    Duplicate,
+    Ambiguous,
+}
+impl MatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Duplicate => "duplicate",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportEntry {
     pub key: String,
     pub name: String,
-    pub match_status: &'static str,
+    pub match_status: MatchStatus,
     #[serde(flatten)]
     pub details: ImportDetails,
 }
@@ -98,19 +116,19 @@ impl HostStore {
         if selected.is_empty() || selected.len() > MAX_HOSTS * 2 {
             return Err(ApiError::Capacity);
         }
-        let guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
+        let guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
         let mut seen = std::collections::HashSet::new();
         let mut entries = Vec::new();
         let mut desktops = Vec::new();
         let desktop_records = if selected.iter().any(|s| s.kind == TransferKind::Screen) {
-            self.desktop_records()?
+            guard.desktops.clone()
         } else {
             Vec::new()
         };
         let mut selections: Vec<_> = selected.iter().collect();
         selections.sort_by_key(|s| match s.kind {
-            TransferKind::Host => (0, guard.iter().position(|r| r.profile.id == s.id)),
+            TransferKind::Host => (0, guard.hosts.iter().position(|r| r.profile.id == s.id)),
             TransferKind::Screen => (1, desktop_records.iter().position(|r| r.profile.id == s.id)),
         });
         for s in selections {
@@ -137,6 +155,7 @@ impl HostStore {
                 continue;
             }
             let r = guard
+                .hosts
                 .iter()
                 .find(|r| r.profile.id == s.id && r.profile.revision == s.expected_revision)
                 .ok_or(ApiError::StateChanged)?;
@@ -157,14 +176,10 @@ impl HostStore {
     }
     pub fn preview_import(&self, mut payload: Payload) -> Result<ImportPreview, ApiError> {
         payload.normalize_and_validate()?;
-        let guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
-        let hosts: Vec<_> = guard.iter().map(|r| r.profile.clone()).collect();
-        let fingerprint = self
-            .source
-            .lock()
-            .map_err(|_| ApiError::StateChanged)?
-            .clone();
+        let guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        let hosts: Vec<_> = guard.hosts.iter().map(|r| r.profile.clone()).collect();
+        let fingerprint = guard.fingerprint.clone();
         let mut entries: Vec<_> = payload
             .entries
             .iter()
@@ -175,9 +190,9 @@ impl HostStore {
                     name: e.name.clone(),
 
                     match_status: match matches.len() {
-                        0 => "new",
-                        1 => "duplicate",
-                        _ => "ambiguous",
+                        0 => MatchStatus::New,
+                        1 => MatchStatus::Duplicate,
+                        _ => MatchStatus::Ambiguous,
                     },
                     details: ImportDetails::Host {
                         origin: e.origin.clone(),
@@ -193,7 +208,7 @@ impl HostStore {
             })
             .collect();
         if !payload.desktops.is_empty() {
-            let local = self.desktop_records()?;
+            let local = guard.desktops.clone();
             for e in &payload.desktops {
                 let matches: Vec<_> = local
                     .iter()
@@ -203,9 +218,9 @@ impl HostStore {
                     key: uuid::Uuid::new_v4().to_string(),
                     name: e.name.clone(),
                     match_status: match matches.len() {
-                        0 => "new",
-                        1 => "duplicate",
-                        _ => "ambiguous",
+                        0 => MatchStatus::New,
+                        1 => MatchStatus::Duplicate,
+                        _ => MatchStatus::Ambiguous,
                     },
                     details: ImportDetails::Screen {
                         mcp_url: e.mcp_url.clone(),
@@ -235,9 +250,9 @@ impl HostStore {
         if selected.len() > MAX_HOSTS * 2 {
             return Err(ApiError::Capacity);
         }
-        let mut guard = self.records.lock().map_err(|_| ApiError::StateChanged)?;
-        self.ensure_source()?;
-        if *self.source.lock().map_err(|_| ApiError::StateChanged)? != preview.fingerprint {
+        let mut guard = self.state.lock().map_err(|_| ApiError::StateChanged)?;
+        self.ensure_source(&guard)?;
+        if guard.fingerprint != preview.fingerprint {
             return Err(ApiError::StateChanged);
         }
         let mut choices = std::collections::HashMap::new();
@@ -265,14 +280,14 @@ impl HostStore {
                 result.skipped += 1;
                 continue;
             }
-            if info.match_status == "ambiguous" {
+            if info.match_status == MatchStatus::Ambiguous {
                 return Err(ApiError::Protocol);
             }
             let ImportDetails::Host { target, .. } = &info.details else {
                 return Err(ApiError::Protocol);
             };
             let (mut profile, index, old_secret) = match (choice.action, target.clone()) {
-                (ImportAction::Add, None) if info.match_status == "new" => (
+                (ImportAction::Add, None) if info.match_status == MatchStatus::New => (
                     HostProfile {
                         id: uuid::Uuid::new_v4().to_string(),
                         revision: 1,
@@ -284,20 +299,24 @@ impl HostStore {
                     None,
                     None,
                 ),
-                (ImportAction::Update, Some(old)) if info.match_status == "duplicate" => {
+                (ImportAction::Update, Some(old))
+                    if info.match_status == MatchStatus::Duplicate =>
+                {
                     let index = candidate
+                        .hosts
                         .iter()
                         .position(|r| r.profile == *old)
                         .ok_or(ApiError::StateChanged)?;
-                    let secret =
-                        if entry.credential.is_none() && !candidate[index].ciphertext.is_empty() {
-                            Some(
-                                self.cipher
-                                    .unseal(&candidate[index].ciphertext, &context(&old))?,
-                            )
-                        } else {
-                            None
-                        };
+                    let secret = if entry.credential.is_none()
+                        && !candidate.hosts[index].ciphertext.is_empty()
+                    {
+                        Some(
+                            self.cipher
+                                .unseal(&candidate.hosts[index].ciphertext, &context(&old))?,
+                        )
+                    } else {
+                        None
+                    };
                     (
                         HostProfile {
                             id: old.id,
@@ -331,21 +350,20 @@ impl HostStore {
                 profile: profile.clone(),
             };
             if let Some(i) = index {
-                candidate[i] = record;
+                candidate.hosts[i] = record;
                 result.updated += 1;
             } else {
-                candidate.push(record);
+                candidate.hosts.push(record);
                 result.added += 1;
             }
             result.profiles.push(profile);
         }
-        if candidate.len() > MAX_HOSTS {
+        if candidate.hosts.len() > MAX_HOSTS {
             return Err(ApiError::Capacity);
         }
         let has_screens = !preview.payload.desktops.is_empty();
         if has_screens {
-            let mut desktops = self.desktop_records()?;
-            let had_desktops = !desktops.is_empty();
+            let mut desktops = guard.desktops.clone();
             for (mut entry, info) in preview.payload.desktops.into_iter().zip(
                 preview
                     .entries
@@ -364,7 +382,7 @@ impl HostStore {
                     return Err(ApiError::Protocol);
                 };
                 let (profile, index) = match (choice.action, target) {
-                    (ImportAction::Add, None) if info.match_status == "new" => (
+                    (ImportAction::Add, None) if info.match_status == MatchStatus::New => (
                         DesktopProfile {
                             id: uuid::Uuid::new_v4().to_string(),
                             revision: 1,
@@ -374,7 +392,9 @@ impl HostStore {
                         },
                         None,
                     ),
-                    (ImportAction::Update, Some(old)) if info.match_status == "duplicate" => {
+                    (ImportAction::Update, Some(old))
+                        if info.match_status == MatchStatus::Duplicate =>
+                    {
                         let i = desktops
                             .iter()
                             .position(|r| r.profile == *old)
@@ -427,16 +447,13 @@ impl HostStore {
                 result.desktops.push(profile);
             }
             if result.added + result.updated > 0 {
-                let bytes = self.encode_desktop_records(&candidate, &desktops)?;
-                if !had_desktops && !desktops.is_empty() {
-                    self.backup_before_desktops()?;
-                }
-                self.persist_bytes(&bytes)?;
-                *guard = candidate;
+                candidate.desktops = desktops;
+                // save() writes the one-time pre-desktop backup itself,
+                // only after the candidate validated and serialized.
+                self.save(&mut guard, candidate)?;
             }
         } else if result.added + result.updated > 0 {
-            self.save(&candidate)?;
-            *guard = candidate;
+            self.save(&mut guard, candidate)?;
         }
         Ok(result)
     }

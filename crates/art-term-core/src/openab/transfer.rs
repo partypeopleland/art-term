@@ -2,8 +2,8 @@
 use super::api::ApiError;
 use crate::{
     model::{
-        canonical_mcp_url, canonical_origin, Category, CodingCli, ConnectionMetadata,
-        DesktopTransport,
+        canonical_mcp_url, canonical_origin, validate_profile_name, Category, CodingCli,
+        ConnectionMetadata, DesktopTransport,
     },
     secret::Secret,
 };
@@ -306,19 +306,14 @@ impl Payload {
         let mut origins = HashSet::new();
         let mut size = 0usize;
         for e in &mut self.entries {
-            if e.name.is_empty()
-                || e.name.len() > 128
-                || e.name.trim() != e.name
-                || e.name.chars().any(char::is_control)
-            {
-                return Err(ApiError::Protocol);
-            }
+            validate_profile_name(&e.name).map_err(|_| ApiError::Protocol)?;
             e.origin = canonical_origin(&e.origin)?;
             if !origins.insert(e.origin.clone()) {
                 return Err(ApiError::Protocol);
             }
-            e.metadata.validate().map_err(|_| ApiError::Protocol)?;
-            e.metadata.normalize_display_name();
+            e.metadata
+                .normalize_and_validate()
+                .map_err(|_| ApiError::Protocol)?;
             size += e.name.len()
                 + e.origin.len()
                 + serde_json::to_vec(&Metadata::from(&e.metadata))
@@ -329,13 +324,7 @@ impl Payload {
         }
         let mut urls = HashSet::new();
         for e in &mut self.desktops {
-            if e.name.is_empty()
-                || e.name.len() > 128
-                || e.name.trim() != e.name
-                || e.name.chars().any(char::is_control)
-            {
-                return Err(ApiError::Protocol);
-            }
+            validate_profile_name(&e.name).map_err(|_| ApiError::Protocol)?;
             e.mcp_url = canonical_mcp_url(&e.mcp_url).map_err(|_| ApiError::Protocol)?;
             if !urls.insert(e.mcp_url.clone())
                 || e.token.as_ref().is_some_and(|t| !t.expose().is_ascii())
@@ -559,6 +548,13 @@ pub fn encode(
             Ok(bytes)
         }
         Some(password) => {
+            // Every secret must be present BEFORE encryption: a missing
+            // credential/token is a protocol violation, not a capacity one.
+            if payload.entries.iter().any(|e| e.credential.is_none())
+                || payload.desktops.iter().any(|e| e.token.is_none())
+            {
+                return Err(ApiError::Protocol);
+            }
             let mut salt = [0; 16];
             let mut nonce = [0; 12];
             getrandom::fill(&mut salt).map_err(|_| ApiError::Storage)?;

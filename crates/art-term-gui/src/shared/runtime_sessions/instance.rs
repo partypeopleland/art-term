@@ -4,21 +4,21 @@ impl RuntimeSessions {
     pub(super) async fn configure_tools(
         hosts: &RuntimeHosts,
         conn: &Arc<Connection>,
-        payload: zeroize::Zeroizing<String>,
-    ) -> anyhow::Result<serde_json::Value> {
+        command: BrokerCommand<'_>,
+    ) -> anyhow::Result<BrokerStatus> {
         let _guard = conn.preview_operation.lock().await;
         let (binding, snapshot) = Self::native_binding(hosts, conn)?;
         let ownership = Arc::new(OwnedShells {
             shells: conn.owned_shells.clone(),
             profile_id: ownership_key(&binding.profile),
         });
-        let result = screenshot::configure(
+        let result = broker::execute(
             &hosts
                 .admin()
                 .map_err(|_| anyhow::anyhow!("Runtime 不可用"))?,
             snapshot,
             &binding.name,
-            payload,
+            command,
             ownership,
             conn.preview_cancel.subscribe(),
             |binding, token, since, generation| {
@@ -28,7 +28,6 @@ impl RuntimeSessions {
         .await
         .map_err(|_| anyhow::anyhow!("受控端工具設定未確認成功；請確認通用工具入口已安裝"))?;
         Self::native_still_current(hosts, conn, &binding)?;
-        anyhow::ensure!(result["ok"] == true, "受控端工具設定失敗");
         Ok(result)
     }
     pub(super) fn direct_snapshot(
@@ -70,8 +69,8 @@ impl RuntimeSessions {
             "桌面或連線已變更"
         );
         Ok(ScreenshotDto {
-            mime: shot.mime,
-            base64: shot.image_base64,
+            mime: shot.mime.as_str().to_owned(),
+            base64: shot.to_base64(),
             source: selected.name,
             desktop_id: Some(selected.id),
             desktop_revision: Some(selected.revision),
@@ -79,23 +78,6 @@ impl RuntimeSessions {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis() as u64,
         })
-    }
-    pub(super) fn tools_confirmed(
-        result: &serde_json::Value,
-        profile: &art_term_core::instance_mcp::DesktopProfile,
-    ) -> bool {
-        let Some(count) = result["adapters"].as_u64().filter(|n| *n > 0) else {
-            return false;
-        };
-        result["ok"] == true
-            && result["targets"].as_array().is_some_and(|targets| {
-                targets.len() as u64 == count
-                    && targets.iter().all(|target| {
-                        target["id"] == profile.id
-                            && target["revision"] == profile.revision
-                            && target["generation"].as_u64().is_some_and(|n| n > 0)
-                    })
-            })
     }
     pub(super) async fn configure_selected(
         hosts: &RuntimeHosts,
@@ -108,12 +90,13 @@ impl RuntimeSessions {
             .desktop(&profile.id)
             .map_err(|_| anyhow::anyhow!("桌面已變更"))?;
         anyhow::ensure!(snapshot.profile == *profile, "桌面已變更");
-        let payload = zeroize::Zeroizing::new(serde_json::json!({"op":"configure","id":profile.id,"revision":profile.revision,"name":profile.name,"url":profile.mcp_url,"token":snapshot.token.expose()}).to_string());
         // Preview is independent of an installed/running adapter. No false tool-ready claim.
-        Ok(Self::configure_tools(hosts, conn, payload)
-            .await
-            .map(|result| Self::tools_confirmed(&result, profile))
-            .unwrap_or(false))
+        Ok(
+            Self::configure_tools(hosts, conn, BrokerCommand::Configure(&snapshot))
+                .await
+                .map(|status| status.confirms_profile(profile))
+                .unwrap_or(false),
+        )
     }
     pub async fn restore_instance(
         &self,
@@ -126,22 +109,18 @@ impl RuntimeSessions {
         let _guard = conn.desktop_operation.lock().await;
         let epoch = *conn.preview_cancel.borrow();
         let mut cancel = conn.preview_cancel.subscribe();
-        let status = Self::configure_tools(
-            hosts,
-            &conn,
-            zeroize::Zeroizing::new("{\"op\":\"current\"}".into()),
-        )
-        .await
-        .context("Shell broker 查詢失敗")?;
+        let status = Self::configure_tools(hosts, &conn, BrokerCommand::Current)
+            .await
+            .context("Shell broker 查詢失敗")?;
         let store = hosts.store().map_err(|_| anyhow::anyhow!("設定不可用"))?;
         let desktops = store.desktops().context("桌面清單讀取失敗")?;
-        let Some(selection) = crate::instance_restore::resolve(&status, &desktops)? else {
+        let Some(plan) = RestorePlan::resolve(&status, &desktops)? else {
             return Ok(None);
         };
         let snapshot = store
-            .desktop(&selection.profile.id)
+            .desktop(&plan.profile().id)
             .context("桌面憑證讀取失敗")?;
-        anyhow::ensure!(snapshot.profile == selection.profile, "桌面設定已變更");
+        anyhow::ensure!(snapshot.profile == *plan.profile(), "桌面設定已變更");
         tokio::select! {
             _ = cancel.changed() => anyhow::bail!("桌面恢復已取消"),
             result = art_term_core::instance_mcp::screenshot(snapshot) => { result.context("桌面預覽重新驗證失敗")?; }
@@ -152,31 +131,27 @@ impl RuntimeSessions {
         );
         // Restoring a local preview must not change the live Shell's identity,
         // credentials or generation, including an assignment from another App.
-        let probe = zeroize::Zeroizing::new(
-            serde_json::json!({"op":"verify","expected_targets":selection.broker_targets})
-                .to_string(),
-        );
-        let tool_ready = Self::configure_tools(hosts, &conn, probe)
-            .await
-            .is_ok_and(|result| result["targets"] == status["targets"]);
-        let current = Self::configure_tools(
+        let tool_ready = Self::configure_tools(
             hosts,
             &conn,
-            zeroize::Zeroizing::new("{\"op\":\"current\"}".into()),
+            BrokerCommand::Verify {
+                expected_targets: plan.expected_targets(),
+            },
         )
         .await
-        .context("Shell broker 重新核對失敗")?;
+        .is_ok_and(|verified| verified.matches_verified(&status));
+        let current = Self::configure_tools(hosts, &conn, BrokerCommand::Current)
+            .await
+            .context("Shell broker 重新核對失敗")?;
         let latest = store
-            .desktop(&selection.profile.id)
+            .desktop(&plan.profile().id)
             .context("桌面憑證讀取失敗")?
             .profile;
-        let profile = selection.confirm(
-            &current,
-            &latest,
-            epoch,
-            *conn.preview_cancel.borrow(),
-            conn.closed.load(Ordering::SeqCst),
-        )?;
+        anyhow::ensure!(
+            !conn.closed.load(Ordering::SeqCst) && *conn.preview_cancel.borrow() == epoch,
+            "桌面恢復已取消"
+        );
+        let profile = plan.confirm(&current, &latest)?;
         *conn
             .selected_desktop
             .lock()
@@ -213,12 +188,7 @@ impl RuntimeSessions {
             .map_err(|_| anyhow::anyhow!("桌面狀態不可用"))?
             .take();
         if previous.is_some() {
-            let _ = Self::configure_tools(
-                hosts,
-                &conn,
-                zeroize::Zeroizing::new("{\"op\":\"clear\"}".into()),
-            )
-            .await;
+            let _ = Self::configure_tools(hosts, &conn, BrokerCommand::Clear).await;
         }
         let snapshot = hosts
             .store()
@@ -267,12 +237,7 @@ impl RuntimeSessions {
             .selected_desktop
             .lock()
             .map_err(|_| anyhow::anyhow!("桌面狀態不可用"))? = None;
-        Self::configure_tools(
-            hosts,
-            &conn,
-            zeroize::Zeroizing::new("{\"op\":\"clear\"}".into()),
-        )
-        .await?;
+        Self::configure_tools(hosts, &conn, BrokerCommand::Clear).await?;
         Ok(())
     }
 }

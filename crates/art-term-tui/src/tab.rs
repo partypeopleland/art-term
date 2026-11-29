@@ -6,8 +6,8 @@ use art_term_core::openab::{
     api::{AdminClient, ApiError},
     history::{self, HistoryChannel, HistoryReply, HistoryRequest, HistoryVersion},
     profiles::HostStore,
-    screenshot::ShellOwnership,
     session::{OutputEvent, Recovery, SessionBinding, SessionError, SessionHandle},
+    ShellOwnership,
 };
 use art_term_core::secret::Secret;
 

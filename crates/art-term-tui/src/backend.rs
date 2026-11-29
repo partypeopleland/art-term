@@ -12,11 +12,10 @@ use art_term_core::{
         history::{self, HistoryVersion},
         profiles::{
             ExportSelection, HostProfile, HostSnapshot, HostStore, ImportAction, ImportDetails,
-            ImportPreview, ImportSelection, TransferKind,
+            ImportPreview, ImportSelection, MatchStatus, TransferKind,
         },
-        screenshot::ShellOwnership,
         session::{SessionBinding, SessionError, SessionHandle},
-        transfer,
+        transfer, ShellOwnership,
     },
 };
 
@@ -410,7 +409,7 @@ impl Backend {
                     .metadata
                     .unwrap_or_default();
                 metadata.category = edit.category;
-                let profile = self.inner.store.update_with_metadata(
+                let profile = self.inner.store.update(
                     &previous.id,
                     previous.revision,
                     edit.name,
@@ -421,7 +420,7 @@ impl Backend {
                 self.cancel_host(&previous.id);
                 profile
             }
-            None => self.inner.store.add_with_metadata(
+            None => self.inner.store.add(
                 edit.name,
                 edit.base_url,
                 credential.ok_or(ApiError::Auth)?,
@@ -631,7 +630,7 @@ impl Backend {
                     ImportDetails::Host { .. } => "Host",
                     ImportDetails::Screen { .. } => "Screen",
                 },
-                status: entry.match_status,
+                status: entry.match_status.as_str(),
                 has_secret: entry.has_secret(),
             })
             .collect();
@@ -660,12 +659,10 @@ impl Backend {
             .iter()
             .map(|entry| ImportSelection {
                 key: entry.key.clone(),
-                action: if entry.match_status == "new" && entry.has_secret() {
-                    ImportAction::Add
-                } else if entry.match_status == "duplicate" && replace_existing {
-                    ImportAction::Update
-                } else {
-                    ImportAction::Skip
+                action: match entry.match_status {
+                    MatchStatus::New if entry.has_secret() => ImportAction::Add,
+                    MatchStatus::Duplicate if replace_existing => ImportAction::Update,
+                    _ => ImportAction::Skip,
                 },
                 credential: None,
             })
@@ -819,7 +816,7 @@ mod tests {
         let configured = backend
             .inner
             .store
-            .update_with_metadata(
+            .update(
                 &selected.id,
                 selected.revision,
                 "Agent".into(),
@@ -894,7 +891,7 @@ mod tests {
         let changed = backend
             .inner
             .store
-            .update_with_metadata(
+            .update(
                 &first.id,
                 first.revision,
                 "Fixture".into(),

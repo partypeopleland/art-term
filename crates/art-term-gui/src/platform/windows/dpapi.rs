@@ -229,7 +229,7 @@ mod tests {
             }),
         };
         let host = store
-            .add_with_metadata(
+            .add(
                 "Fixture".into(),
                 "https://fixture.example:8443".into(),
                 Secret::new(secret.into()).unwrap(),
@@ -257,6 +257,7 @@ mod tests {
                 "Renamed".into(),
                 host.base_url.clone(),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(renamed.revision, host.revision + 1);
@@ -270,7 +271,7 @@ mod tests {
             coding_cli: None,
         };
         let recategorized = reopened
-            .update_with_metadata(
+            .update(
                 &renamed.id,
                 renamed.revision,
                 renamed.name.clone(),
@@ -293,7 +294,8 @@ mod tests {
                 recategorized.revision,
                 "Renamed".into(),
                 "https://other.example:8443".into(),
-                None
+                None,
+                None,
             )
             .is_err());
         assert_eq!(fs::read(&path).unwrap(), before_refusal);

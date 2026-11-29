@@ -1,8 +1,8 @@
 //! Native-owned, bounded Host history helper channel. Work PTY is never touched.
 use super::{
     api::AdminClient,
+    ephemeral::{EphemeralShell, ShellOwnership},
     profiles::HostSnapshot,
-    screenshot::ShellOwnership,
     session::{SessionBinding, SessionError, SessionHandle},
 };
 use crate::secret::Secret;
@@ -105,7 +105,7 @@ impl HistoryVersion {
             Self::Legacy
         })
     }
-    pub fn wrapper_script(self) -> &'static str {
+    fn wrapper_script(self) -> &'static str {
         match self {
             Self::Legacy => "tmux-shell.py",
             Self::Paged => "tmux-v2/tmux-shell.py",
@@ -134,7 +134,6 @@ impl HistoryVersion {
     }
 }
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
-const CLEANUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const FRAME_CAP: usize = 256 * 1024;
 const SAFE_INT: u64 = 9_007_199_254_740_991;
 fn hex(value: &str, size: usize) -> bool {
@@ -143,47 +142,9 @@ fn hex(value: &str, size: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-struct Cleanup {
-    api: AdminClient,
-    host: Option<HostSnapshot>,
-    name: String,
-    ownership: Arc<dyn ShellOwnership>,
-}
-impl Cleanup {
-    async fn delete(&mut self) {
-        if let Some(host) = self.host.as_ref() {
-            if matches!(
-                tokio::time::timeout(CLEANUP_DEADLINE, self.api.delete(host, &self.name)).await,
-                Ok(Ok(())) | Ok(Err(super::api::ApiError::SessionMissing))
-            ) {
-                self.ownership.unmark(&self.name);
-                self.host = None;
-            }
-        }
-    }
-}
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let Some(host) = self.host.take() else { return };
-        let api = self.api.clone();
-        let name = self.name.clone();
-        let ownership = self.ownership.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if matches!(
-                    tokio::time::timeout(CLEANUP_DEADLINE, api.delete(&host, &name)).await,
-                    Ok(Ok(())) | Ok(Err(super::api::ApiError::SessionMissing))
-                ) {
-                    ownership.unmark(&name);
-                }
-            });
-        }
-    }
-}
 /// Contains the helper token only in its native SessionHandle. Not serializable.
 pub struct HistoryChannel {
-    handle: Option<SessionHandle>,
-    cleanup: Cleanup,
+    shell: EphemeralShell,
     nonce: String,
     instance: String,
     key: String,
@@ -199,21 +160,21 @@ pub struct HistoryChannel {
 impl HistoryChannel {
     /// Reserved owned Shell name; never a credential or ownership proof.
     pub fn helper_name(&self) -> &str {
-        &self.cleanup.name
+        self.shell.name()
     }
-    pub fn native_held(&self) -> bool {
+    #[cfg(test)]
+    fn native_held(&self) -> bool {
         self.native_held
     }
-    pub fn native_uncertain(&self) -> bool {
+    #[cfg(test)]
+    fn native_uncertain(&self) -> bool {
         !self.native_known
     }
     pub fn native_supported(&self) -> bool {
         self.native_viewport
     }
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-    pub fn instance(&self) -> &str {
+    #[cfg(test)]
+    fn instance(&self) -> &str {
         &self.instance
     }
     pub async fn open<F, Fut>(
@@ -231,16 +192,12 @@ impl HistoryChannel {
         if !hex(key, 24) {
             return Err(SessionError::Protocol);
         }
-        let name = super::screenshot::new_shell_name();
-        ownership.mark(&name)?;
+        // One absolute deadline covers create→attach→ready exchange;
+        // cleanup keeps its own bounded budget inside `EphemeralShell`.
+        let deadline = tokio::time::Instant::now() + DEADLINE;
+        let shell = EphemeralShell::open(api, host, ownership, attach, deadline, None).await?;
         let mut channel = Self {
-            handle: None,
-            cleanup: Cleanup {
-                api: api.clone(),
-                host: Some(host),
-                name,
-                ownership,
-            },
+            shell,
             nonce: uuid::Uuid::new_v4().simple().to_string(),
             instance: String::new(),
             key: key.into(),
@@ -253,29 +210,10 @@ impl HistoryChannel {
             native_held: false,
             native_known: true,
         };
-        let result = tokio::time::timeout(DEADLINE, async {
-            let host = channel
-                .cleanup
-                .host
-                .as_ref()
-                .ok_or(SessionError::Internal)?;
-            let grant = match api.create(host, &channel.cleanup.name).await {
-                Ok(g) => g,
-                Err(super::api::ApiError::StateChanged) => {
-                    channel.cleanup.ownership.unmark(&channel.cleanup.name);
-                    channel.cleanup.host = None;
-                    return Err(SessionError::StateChanged);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if grant.session != channel.cleanup.name {
-                return Err(SessionError::Protocol);
-            }
-            let binding = SessionBinding::from_grant(host.profile.clone(), &grant)?;
-            channel.handle = Some(attach(binding, grant.token, 0, 1).await?);
+        let result = tokio::time::timeout_at(deadline, async {
             channel
-                .handle
-                .as_ref()
+                .shell
+                .handle()
                 .ok_or(SessionError::Internal)?
                 .write(
                     format!(
@@ -324,7 +262,7 @@ impl HistoryChannel {
         }
     }
     pub async fn request(&mut self, request: HistoryRequest) -> Result<HistoryReply, SessionError> {
-        if self.handle.is_none() {
+        if self.shell.handle().is_none() {
             return Err(SessionError::Cancelled);
         }
         // A dropped request future is never replayed; only closing this helper is safe.
@@ -402,8 +340,8 @@ impl HistoryChannel {
         }
         self.in_flight = true;
         let result = tokio::time::timeout(DEADLINE, async {
-            self.handle
-                .as_ref()
+            self.shell
+                .handle()
                 .ok_or(SessionError::Cancelled)?
                 .write(bytes.as_bytes())?;
             let reply = self.receive(false).await?;
@@ -436,7 +374,7 @@ impl HistoryChannel {
         if self.native_viewport
             && (!self.native_known || self.native_held)
             && !self.in_flight
-            && self.handle.is_some()
+            && self.shell.handle().is_some()
         {
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
@@ -446,8 +384,8 @@ impl HistoryChannel {
                 serde_json::json!({"v":1,"nonce":self.nonce,"requestId":id,"op":"follow"})
             );
             let confirmed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                self.handle
-                    .as_ref()
+                self.shell
+                    .handle()
                     .ok_or(SessionError::Cancelled)?
                     .write(wire.as_bytes())?;
                 let reply = self.receive(false).await?;
@@ -474,7 +412,7 @@ impl HistoryChannel {
             self.in_flight = false;
         }
         // An abandoned in-flight operation is never replayed. Pipe guard owns crash cleanup.
-        if !self.in_flight && self.handle.is_some() && !self.instance.is_empty() {
+        if !self.in_flight && self.shell.handle().is_some() && !self.instance.is_empty() {
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
             self.in_flight = true;
@@ -483,8 +421,8 @@ impl HistoryChannel {
                 serde_json::json!({"v":1,"nonce":self.nonce,"requestId":id,"op":"close"})
             );
             let confirmed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                self.handle
-                    .as_ref()
+                self.shell
+                    .handle()
                     .ok_or(SessionError::Cancelled)?
                     .write(wire.as_bytes())?;
                 let reply = self.receive(false).await?;
@@ -498,10 +436,10 @@ impl HistoryChannel {
         self.native_known && !self.native_held
     }
     async fn hard_close(&mut self) {
-        if let Some(handle) = self.handle.take() {
+        if let Some(handle) = self.shell.take_handle() {
             handle.shutdown().await;
         }
-        self.cleanup.delete().await;
+        self.shell.delete().await;
     }
     async fn receive(&mut self, ready: bool) -> Result<serde_json::Value, SessionError> {
         loop {
@@ -538,7 +476,7 @@ impl HistoryChannel {
             if self.buffer.len() > cap {
                 return Err(SessionError::Capacity);
             }
-            let handle = self.handle.as_ref().ok_or(SessionError::Cancelled)?;
+            let handle = self.shell.handle().ok_or(SessionError::Cancelled)?;
             let poll = handle.poll()?;
             for event in poll.events {
                 match event {

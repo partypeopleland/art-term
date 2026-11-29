@@ -2,11 +2,9 @@ use crate::{
     backend::{Backend, ScreenSelection},
     tab::TabId,
 };
-use art_term_core::{image as image_limits, openab::screenshot::ShotImage};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use art_term_core::image::DecodedImage;
 use std::{
     future::Future,
-    io::Cursor,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -120,18 +118,18 @@ trait CaptureSource: Send + Sync + 'static {
     fn capture(
         &self,
         selection: ScreenSelection,
-    ) -> impl Future<Output = Result<ShotImage, PreviewError>> + Send;
+    ) -> impl Future<Output = Result<DecodedImage, PreviewError>> + Send;
     fn current(&self, selection: &ScreenSelection) -> bool;
 }
 impl CaptureSource for Backend {
     fn capture(
         &self,
         selection: ScreenSelection,
-    ) -> impl Future<Output = Result<ShotImage, PreviewError>> + Send {
+    ) -> impl Future<Output = Result<DecodedImage, PreviewError>> + Send {
         let snapshot = self.screen_snapshot(&selection);
         async move {
             let snapshot = snapshot.map_err(|_| PreviewError::Unavailable)?;
-            art_term_core::instance_mcp::screenshot(snapshot)
+            art_term_core::instance_mcp::screenshot_decoded(snapshot)
                 .await
                 .map_err(|_| PreviewError::Unavailable)
         }
@@ -210,15 +208,14 @@ async fn run(
         // A target change does not drop the core future before its MCP session closes.
         let captured = source.capture(target.screen.clone()).await;
         let result = match captured {
+            // The core already decoded and validated the pixels once.
+            // joining the capture future keeps cleanup inside the session.
             Ok(shot)
                 if matches_target(&requests, &target)
                     && !*stopping.borrow()
                     && source.current(&target.screen) =>
             {
-                // Blocking preparation is joined, including when the selection changes.
-                tokio::task::spawn_blocking(move || decode(shot))
-                    .await
-                    .unwrap_or(Err(PreviewError::InvalidImage))
+                Ok(shot.pixels)
             }
             Ok(_) => Err(PreviewError::Unavailable),
             Err(error) => Err(error),
@@ -257,46 +254,14 @@ async fn run(
     }
 }
 
-fn decode(shot: ShotImage) -> Result<image::DynamicImage, PreviewError> {
-    if shot.image_base64.len() > image_limits::MAX_BASE64_LEN
-        || shot.width == 0
-        || shot.height == 0
-        || shot.width > image_limits::MAX_DIMENSION
-        || shot.height > image_limits::MAX_DIMENSION
-    {
-        return Err(PreviewError::InvalidImage);
-    }
-    let format = match shot.mime.as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        _ => return Err(PreviewError::InvalidImage),
-    };
-    let bytes = STANDARD
-        .decode(&shot.image_base64)
-        .map_err(|_| PreviewError::InvalidImage)?;
-    if bytes.is_empty() || bytes.len() > image_limits::MAX_IMAGE_BYTES {
-        return Err(PreviewError::InvalidImage);
-    }
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(image_limits::MAX_DIMENSION);
-    limits.max_image_height = Some(image_limits::MAX_DIMENSION);
-    limits.max_alloc = Some(image_limits::MAX_ALLOC_BYTES);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| PreviewError::InvalidImage)?;
-    if image.width() != shot.width || image.height() != shot.height {
-        return Err(PreviewError::InvalidImage);
-    }
-    Ok(image)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use art_term_core::image::ImageMime;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Semaphore;
 
-    fn shot() -> ShotImage {
+    fn shot() -> DecodedImage {
         let mut image = image::RgbImage::new(40, 40);
         for (x, y, pixel) in image.enumerate_pixels_mut() {
             *pixel = image::Rgb(if y < 20 {
@@ -307,13 +272,11 @@ mod tests {
                 [0, 255, 0]
             });
         }
-        let mut bytes = Cursor::new(Vec::new());
-        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-        ShotImage {
-            mime: "image/png".into(),
-            image_base64: STANDARD.encode(bytes.into_inner()),
+        DecodedImage {
+            mime: ImageMime::Png,
             width: 40,
             height: 40,
+            pixels: image::DynamicImage::ImageRgb8(image),
         }
     }
 
@@ -326,33 +289,6 @@ mod tests {
                 revision: 1,
             },
         }
-    }
-
-    #[test]
-    fn decode_preserves_source_and_rejects_invalid_images() {
-        let decoded = decode(shot()).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (40, 40));
-        let mut invalid = shot();
-        invalid.width += 1;
-        assert!(matches!(decode(invalid), Err(PreviewError::InvalidImage)));
-        let mut invalid = shot();
-        invalid.image_base64 = STANDARD.encode(b"not PNG");
-        assert!(matches!(decode(invalid), Err(PreviewError::InvalidImage)));
-    }
-
-    #[test]
-    fn jpeg_is_supported_and_declared_size_is_bounded() {
-        let mut bytes = Cursor::new(Vec::new());
-        image::RgbImage::new(40, 40)
-            .write_to(&mut bytes, image::ImageFormat::Jpeg)
-            .unwrap();
-        let mut jpeg = shot();
-        jpeg.mime = "image/jpeg".into();
-        jpeg.image_base64 = STANDARD.encode(bytes.into_inner());
-        assert!(decode(jpeg).is_ok());
-        let mut excessive = shot();
-        excessive.width = image_limits::MAX_DIMENSION + 1;
-        assert!(matches!(decode(excessive), Err(PreviewError::InvalidImage)));
     }
 
     #[test]
@@ -415,7 +351,7 @@ mod tests {
         }
     }
     impl CaptureSource for MockSource {
-        async fn capture(&self, _: ScreenSelection) -> Result<ShotImage, PreviewError> {
+        async fn capture(&self, _: ScreenSelection) -> Result<DecodedImage, PreviewError> {
             let active = self.state.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.state.max_active.fetch_max(active, Ordering::SeqCst);
             self.state.started_at.lock().unwrap().push(Instant::now());
