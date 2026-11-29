@@ -510,15 +510,23 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        // A definitely-closed loopback port: a real connect attempt
-        // fails fast as a transport error instead of stalling. If the
-        // freshness gate were missing, the second attempt would surface
-        // Transport/Tls — never StateChanged.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // A retained loopback listener counts real TCP accepts: attempt
+        // 1 connects then fails its TLS handshake when the socket is
+        // dropped (Transport — retried); if the freshness gate were
+        // missing, the stale attempt would connect too and the count
+        // would reach 2.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let accepted = accepted.clone();
+            std::thread::spawn(move || {
+                while let Ok((stream, _)) = listener.accept() {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+        }
         let store = HostStore::load(dir.path().join("connections.toml"), Arc::new(Cipher)).unwrap();
         let profile = store
             .add(
@@ -565,5 +573,10 @@ mod tests {
             .await;
         assert!(matches!(result, Err(SessionError::StateChanged)));
         assert_eq!(attempts, 2, "stale catalog must stop the retry loop");
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the pre-mutation attempt may reach the network"
+        );
     }
 }
