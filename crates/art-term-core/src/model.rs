@@ -304,6 +304,21 @@ pub enum ConnectionKind {
 mod tests {
     use super::*;
 
+    /// `https://<host>.test<path>` padded to exactly `total` bytes with
+    /// dot-joined ≤63-byte labels, so the raw-length bound is exercised
+    /// without tripping URL parser host rules.
+    fn padded_https_url(path: &str, total: usize) -> String {
+        let host_len = total - "https://".len() - ".test".len() - path.len();
+        let label = "a".repeat(63);
+        let mut host = String::new();
+        while host.len() + label.len() + 1 <= host_len {
+            host.push_str(&label);
+            host.push('.');
+        }
+        host.push_str(&"b".repeat(host_len - host.len()));
+        format!("https://{host}.test{path}")
+    }
+
     #[test]
     fn canonical_origin_accepts_only_bare_https_origins() {
         assert_eq!(
@@ -337,8 +352,16 @@ mod tests {
         ] {
             assert!(canonical_origin(invalid).is_err(), "accepted {invalid:?}");
         }
-        // The raw-length bound is enforced before URL parsing.
-        assert!(canonical_origin(&format!("https://{}.test", "a".repeat(2041))).is_err());
+        // The raw-length bound is enforced before URL parsing: exactly
+        // 2048 bytes passes, 2049 fails. The host is padded with
+        // dot-joined ≤63-byte labels so URL parsing itself stays valid.
+        assert!(canonical_origin(&padded_https_url("", 2048)).is_ok());
+        assert!(canonical_origin(&padded_https_url("", 2049)).is_err());
+        // The raw path check runs before URL normalization can erase
+        // dot-segments or empty userinfo.
+        for raw in ["https://@example.test", "https://example.test/."] {
+            assert!(canonical_origin(raw).is_err(), "accepted {raw}");
+        }
     }
 
     #[test]
@@ -360,10 +383,14 @@ mod tests {
             "https://user@desk.example/mcp",
             "https://desk.example\\mcp",
             " https://desk.example/mcp",
+            "https://desk.example/mcp\n",
             "ftp://desk.example/mcp",
         ] {
             assert!(canonical_mcp_url(invalid).is_err(), "accepted {invalid:?}");
         }
+        // Same 2048-byte raw bound as canonical_origin.
+        assert!(canonical_mcp_url(&padded_https_url("/mcp", 2048)).is_ok());
+        assert!(canonical_mcp_url(&padded_https_url("/mcp", 2049)).is_err());
         assert!(canonical_mcp_url(&format!("https://{}.test/mcp", "a".repeat(2040))).is_err());
     }
 
@@ -483,13 +510,30 @@ mod tests {
         };
         blank.normalize_and_validate().unwrap();
         assert!(blank.display_name.is_none());
-        // Raw control characters are rejected before trimming can hide them.
-        for raw in ["a\nb", "a\tb", "ok\u{7f}"] {
+        // Raw control characters are rejected before trimming can hide
+        // them. The edge cases are the discriminating ones: `\t`, `\n`,
+        // `\r` are Unicode whitespace, so without the pre-trim check
+        // `trim()` would strip them and the value would validate —
+        // deleting L247–253 must turn these red.
+        for raw in [
+            "\nDesk",
+            "Desk\t",
+            "\t",
+            " \r\n",
+            "\u{b}Desk",
+            // Interior controls survive trim; validate() still rejects.
+            "a\nb",
+            "a\tb",
+            "ok\u{7f}",
+        ] {
             let mut metadata = ConnectionMetadata {
                 display_name: Some(raw.into()),
                 ..Default::default()
             };
-            assert!(metadata.normalize_and_validate().is_err());
+            assert!(
+                metadata.normalize_and_validate().is_err(),
+                "accepted {raw:?}"
+            );
         }
         // The stored-value bound is 20 chars and covers the retained value.
         let mut long = ConnectionMetadata {

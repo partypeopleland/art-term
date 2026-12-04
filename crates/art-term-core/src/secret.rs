@@ -78,8 +78,8 @@ mod tests {
         for bad in ["has space", "has\ttab", "has\nnewline", "del\u{7f}"] {
             assert!(Secret::new(bad.into()).is_err(), "accepted {bad:?}");
         }
-        // The byte rule rejects only control bytes and DEL; non-ASCII
-        // credentials stay valid.
+        // The byte rule rejects ASCII control bytes, space and DEL;
+        // non-ASCII credentials stay valid.
         assert!(Secret::new("密".into()).is_ok());
         assert_eq!(Secret::new("token".into()).unwrap().expose(), "token");
     }
