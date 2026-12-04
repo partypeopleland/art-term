@@ -299,3 +299,261 @@ pub enum ConnectionKind {
     Agent,
     Screen,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `https://<host>.test<path>` padded to exactly `total` bytes with
+    /// dot-joined ≤63-byte labels, so the raw-length bound is exercised
+    /// without tripping URL parser host rules.
+    fn padded_https_url(path: &str, total: usize) -> String {
+        let host_len = total - "https://".len() - ".test".len() - path.len();
+        let label = "a".repeat(63);
+        let mut host = String::new();
+        while host.len() + label.len() + 1 <= host_len {
+            host.push_str(&label);
+            host.push('.');
+        }
+        host.push_str(&"b".repeat(host_len - host.len()));
+        format!("https://{host}.test{path}")
+    }
+
+    #[test]
+    fn canonical_origin_accepts_only_bare_https_origins() {
+        assert_eq!(
+            canonical_origin("https://example.test").unwrap(),
+            "https://example.test/"
+        );
+        assert_eq!(
+            canonical_origin("https://EXAMPLE.test:443").unwrap(),
+            "https://example.test/"
+        );
+        assert_eq!(
+            canonical_origin("https://[::1]:8443/").unwrap(),
+            "https://[::1]:8443/"
+        );
+        for invalid in [
+            "",
+            "http://example.test",
+            "wss://example.test",
+            "https://user@example.test",
+            "https://user:pass@example.test",
+            "https://example.test/path",
+            "https://example.test//",
+            "https://example.test?x=1",
+            "https://example.test#frag",
+            "https://example.test\\",
+            " https://example.test",
+            "https://example.test ",
+            "https://example.test\n",
+            "https://",
+            "not a url",
+        ] {
+            assert!(canonical_origin(invalid).is_err(), "accepted {invalid:?}");
+        }
+        // The raw-length bound is enforced before URL parsing: exactly
+        // 2048 bytes passes, 2049 fails. The host is padded with
+        // dot-joined ≤63-byte labels so URL parsing itself stays valid.
+        assert!(canonical_origin(&padded_https_url("", 2048)).is_ok());
+        assert!(canonical_origin(&padded_https_url("", 2049)).is_err());
+        // The raw path check runs before URL normalization can erase
+        // dot-segments or empty userinfo.
+        for raw in ["https://@example.test", "https://example.test/."] {
+            assert!(canonical_origin(raw).is_err(), "accepted {raw}");
+        }
+    }
+
+    #[test]
+    fn canonical_mcp_url_requires_http_scheme_and_fixed_mcp_path() {
+        assert_eq!(
+            canonical_mcp_url("https://desk.example/mcp").unwrap(),
+            "https://desk.example/mcp"
+        );
+        // Plain HTTP is a syntax-level acceptance; the MCP client owns the
+        // loopback/Tailnet trust decision.
+        assert!(canonical_mcp_url("http://localhost:8080/mcp").is_ok());
+        for invalid in [
+            "",
+            "https://desk.example/",
+            "https://desk.example/mcp/",
+            "https://desk.example/MCP",
+            "https://desk.example/mcp?x=1",
+            "https://desk.example/mcp#frag",
+            "https://user@desk.example/mcp",
+            "https://desk.example\\mcp",
+            " https://desk.example/mcp",
+            "https://desk.example/mcp\n",
+            "ftp://desk.example/mcp",
+        ] {
+            assert!(canonical_mcp_url(invalid).is_err(), "accepted {invalid:?}");
+        }
+        // Same 2048-byte raw bound as canonical_origin.
+        assert!(canonical_mcp_url(&padded_https_url("/mcp", 2048)).is_ok());
+        assert!(canonical_mcp_url(&padded_https_url("/mcp", 2049)).is_err());
+        assert!(canonical_mcp_url(&format!("https://{}.test/mcp", "a".repeat(2040))).is_err());
+    }
+
+    #[test]
+    fn profile_names_are_bounded_trimmed_and_control_free() {
+        assert!(validate_profile_name("Desk").is_ok());
+        assert!(validate_profile_name(&"界".repeat(42)).is_ok()); // 126 bytes
+        assert!(validate_profile_name(&"界".repeat(43)).is_err()); // 129 bytes
+        for invalid in ["", " padded ", "has\ttab", "has\nnewline", "del\u{7f}"] {
+            assert!(
+                validate_profile_name(invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+        assert!(validate_profile_name(&"a".repeat(128)).is_ok());
+        assert!(validate_profile_name(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn session_names_follow_the_runtime_slug_rule() {
+        let name32 = "a".repeat(32);
+        let name33 = "a".repeat(33);
+        assert!(validate_session_name("th2-0123456789abcdef01234567").is_ok());
+        assert!(validate_session_name(&name32).is_ok());
+        for invalid in [
+            "",
+            name33.as_str(),
+            "Upper",
+            "under_score",
+            "dot.name",
+            " space",
+            "trailing ",
+            "white space",
+        ] {
+            assert!(
+                validate_session_name(invalid).is_err(),
+                "accepted {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn identifier_predicates_match_their_contracts() {
+        assert!(is_canonical_uuid("3f6b1c2e-8a4d-4e5f-9b7c-0d1e2f3a4b5c"));
+        for invalid in [
+            "3F6B1C2E-8A4D-4E5F-9B7C-0D1E2F3A4B5C",
+            "3f6b1c2e8a4d4e5f9b7c0d1e2f3a4b5c",
+            "{3f6b1c2e-8a4d-4e5f-9b7c-0d1e2f3a4b5c}",
+            "",
+        ] {
+            assert!(!is_canonical_uuid(invalid), "accepted {invalid:?}");
+        }
+        let slug32 = "a".repeat(32);
+        let slug33 = "a".repeat(33);
+        for valid in ["abc", "a-b-c", "0", slug32.as_str()] {
+            assert!(is_legacy_slug(valid), "rejected {valid:?}");
+        }
+        for invalid in ["", "-lead", "UPPER", "has space", slug33.as_str()] {
+            assert!(!is_legacy_slug(invalid), "accepted {invalid:?}");
+        }
+    }
+
+    fn cli() -> CodingCli {
+        CodingCli {
+            id: "codex".into(),
+            name: "Codex".into(),
+            command: "codex".into(),
+            args: vec!["--yolo".into()],
+        }
+    }
+
+    #[test]
+    fn coding_cli_validation_covers_every_bound() {
+        assert!(cli().validate().is_ok());
+        let mut bad = cli();
+        bad.id = "Codex".into();
+        assert!(bad.validate().is_err());
+        let mut bad = cli();
+        bad.name = " ".into();
+        assert!(bad.validate().is_err());
+        let mut bad = cli();
+        bad.name = "n".repeat(81);
+        assert!(bad.validate().is_err());
+        let mut bad = cli();
+        bad.command = String::new();
+        assert!(bad.validate().is_err());
+        let mut bad = cli();
+        bad.command = "-flag".into();
+        assert!(bad.validate().is_err());
+        let mut bad = cli();
+        bad.command = "x".repeat(257);
+        assert!(bad.validate().is_err());
+        let mut bad = cli();
+        bad.args = vec!["a".repeat(1025)];
+        assert!(bad.validate().is_err());
+        let mut bad = cli();
+        bad.args = (0..33).map(|i| format!("a{i}")).collect();
+        assert!(bad.validate().is_err());
+        // The combined command+args byte bound is enforced last.
+        let mut bad = cli();
+        bad.command = "c".repeat(256);
+        bad.args = vec!["a".repeat(1024); 8];
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn metadata_normalization_rejects_raw_controls_then_trims() {
+        let mut metadata = ConnectionMetadata {
+            display_name: Some("  Desk  ".into()),
+            ..Default::default()
+        };
+        metadata.normalize_and_validate().unwrap();
+        assert_eq!(metadata.display_name.as_deref(), Some("Desk"));
+        let mut blank = ConnectionMetadata {
+            display_name: Some("   ".into()),
+            ..Default::default()
+        };
+        blank.normalize_and_validate().unwrap();
+        assert!(blank.display_name.is_none());
+        // Raw control characters are rejected before trimming can hide
+        // them. The edge cases are the discriminating ones: `\t`, `\n`,
+        // `\r` are Unicode whitespace, so without the pre-trim check
+        // `trim()` would strip them and the value would validate —
+        // deleting L247–253 must turn these red.
+        for raw in [
+            "\nDesk",
+            "Desk\t",
+            "\t",
+            " \r\n",
+            "\u{b}Desk",
+            // Interior controls survive trim; validate() still rejects.
+            "a\nb",
+            "a\tb",
+            "ok\u{7f}",
+        ] {
+            let mut metadata = ConnectionMetadata {
+                display_name: Some(raw.into()),
+                ..Default::default()
+            };
+            assert!(
+                metadata.normalize_and_validate().is_err(),
+                "accepted {raw:?}"
+            );
+        }
+        // The stored-value bound is 20 chars and covers the retained value.
+        let mut long = ConnectionMetadata {
+            display_name: Some("界".repeat(20)),
+            ..Default::default()
+        };
+        long.normalize_and_validate().unwrap();
+        let mut over = ConnectionMetadata {
+            display_name: Some("界".repeat(21)),
+            ..Default::default()
+        };
+        assert!(over.normalize_and_validate().is_err());
+        // An invalid nested CLI propagates through metadata validation.
+        let mut bad_cli = ConnectionMetadata {
+            coding_cli: Some(CodingCli {
+                id: "Bad ID".into(),
+                ..cli()
+            }),
+            ..Default::default()
+        };
+        assert!(bad_cli.normalize_and_validate().is_err());
+    }
+}
