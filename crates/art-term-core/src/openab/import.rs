@@ -458,3 +458,124 @@ impl HostStore {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_selection_wire_contract_is_camel_case_and_strict() {
+        // kind defaults to host and ids/revisions are required.
+        let s: ExportSelection =
+            serde_json::from_str(r#"{"id":"h1","expectedRevision":3}"#).unwrap();
+        assert_eq!(s.kind, TransferKind::Host);
+        assert_eq!(s.id, "h1");
+        assert_eq!(s.expected_revision, 3);
+        let s: ExportSelection =
+            serde_json::from_str(r#"{"kind":"screen","id":"d1","expectedRevision":9}"#).unwrap();
+        assert_eq!(s.kind, TransferKind::Screen);
+        for raw in [
+            // Unknown fields are denied on the native boundary.
+            r#"{"id":"h1","expectedRevision":1,"extra":true}"#,
+            r#"{"kind":"host","id":"h1"}"#,
+            r#"{"kind":"Host","id":"h1","expectedRevision":1}"#,
+            r#"{"kind":"desktop","id":"h1","expectedRevision":1}"#,
+            r#"{"id":"h1","expectedRevision":"3"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ExportSelection>(raw).is_err(),
+                "accepted {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_kind_and_import_action_use_lowercase_wire_names() {
+        for (raw, kind) in [
+            (r#""host""#, TransferKind::Host),
+            (r#""screen""#, TransferKind::Screen),
+        ] {
+            assert_eq!(serde_json::from_str::<TransferKind>(raw).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<TransferKind>(r#""Host""#).is_err());
+        for (raw, action) in [
+            (r#""add""#, ImportAction::Add),
+            (r#""update""#, ImportAction::Update),
+            (r#""skip""#, ImportAction::Skip),
+        ] {
+            assert_eq!(serde_json::from_str::<ImportAction>(raw).unwrap(), action);
+        }
+        assert!(serde_json::from_str::<ImportAction>(r#""Add""#).is_err());
+    }
+
+    #[test]
+    fn match_status_serializes_the_vue_preview_strings() {
+        for (status, wire) in [
+            (MatchStatus::New, "new"),
+            (MatchStatus::Duplicate, "duplicate"),
+            (MatchStatus::Ambiguous, "ambiguous"),
+        ] {
+            assert_eq!(status.as_str(), wire);
+            assert_eq!(
+                serde_json::to_string(&status).unwrap(),
+                format!("\"{wire}\"")
+            );
+        }
+    }
+
+    fn host_entry(has_credential: bool) -> ImportEntry {
+        ImportEntry {
+            key: "k".into(),
+            name: "Desk".into(),
+            match_status: MatchStatus::New,
+            details: ImportDetails::Host {
+                origin: "https://a.example/".into(),
+                metadata: ConnectionMetadata::default(),
+                has_credential,
+                target: None,
+            },
+        }
+    }
+
+    #[test]
+    fn import_entry_reports_secret_presence_per_kind() {
+        assert!(host_entry(true).has_secret());
+        assert!(!host_entry(false).has_secret());
+        let screen = ImportEntry {
+            key: "k".into(),
+            name: "Desk".into(),
+            match_status: MatchStatus::New,
+            details: ImportDetails::Screen {
+                mcp_url: "https://a.example/mcp".into(),
+                has_token: true,
+                target: None,
+            },
+        };
+        assert!(screen.has_secret());
+    }
+
+    #[test]
+    fn import_entry_serializes_kind_tag_and_camel_case_fields() {
+        let json = serde_json::to_value(host_entry(true)).unwrap();
+        assert_eq!(json["kind"], "host");
+        assert_eq!(json["matchStatus"], "new");
+        assert_eq!(json["hasCredential"], true);
+        assert_eq!(json["origin"], "https://a.example/");
+        assert!(json.get("has_secret").is_none());
+        assert!(json.get("match_status").is_none());
+        let json = serde_json::to_value(ImportEntry {
+            key: "k".into(),
+            name: "Desk".into(),
+            match_status: MatchStatus::Duplicate,
+            details: ImportDetails::Screen {
+                mcp_url: "https://a.example/mcp".into(),
+                has_token: false,
+                target: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(json["kind"], "screen");
+        assert_eq!(json["mcpUrl"], "https://a.example/mcp");
+        assert_eq!(json["hasToken"], false);
+    }
+}
