@@ -1,5 +1,3 @@
-#[path = "catalog_path.rs"]
-mod catalog_path;
 #[path = "connection_order.rs"]
 mod connection_order;
 #[path = "import.rs"]
@@ -7,6 +5,8 @@ mod import;
 #[path = "instance_profiles.rs"]
 mod instance_profiles;
 use super::api::ApiError;
+pub(super) use super::catalog_path::backup_path;
+use super::catalog_path::{check_path, ensure_lock_dir, lock_dir_path, open_lock_sidecar};
 pub use crate::model::{HostProfile, HostSnapshot};
 use crate::{
     model::{
@@ -15,8 +15,6 @@ use crate::{
     },
     secret::{CredentialCipher, CredentialContext, Secret},
 };
-pub(super) use catalog_path::backup_path;
-use catalog_path::{check_path, ensure_lock_dir, lock_dir_path, open_lock_sidecar};
 pub use import::{
     ExportSelection, ImportAction, ImportDetails, ImportEntry, ImportPreview, ImportResult,
     ImportSelection, MatchStatus, TransferKind,
