@@ -117,11 +117,12 @@ impl HistoryVersion {
             return Err(SessionError::Protocol);
         }
         let fallback = format!(
-            "exec python3 \"$HOME/.local/share/art-term/openab-pty/{}\" {key}",
-            self.wrapper_script()
+            "exec python3 \"{}\" {key}",
+            super::pty_path(self.wrapper_script())
         );
         Ok(if self == Self::Paged {
-            format!("if [ -f \"$HOME/.local/share/art-term/tools/tmux-shell.py\" ]; then exec python3 \"$HOME/.local/share/art-term/tools/tmux-shell.py\" {key}; else {fallback}; fi\n")
+            let overlay = super::tools_path("tmux-shell.py");
+            format!("if [ -f \"{overlay}\" ]; then exec python3 \"{overlay}\" {key}; else {fallback}; fi\n")
         } else {
             format!("{fallback}\n")
         })
@@ -217,9 +218,12 @@ impl HistoryChannel {
                 .ok_or(SessionError::Internal)?
                 .write(
                     format!(
-                    "exec \"$HOME/.local/share/art-term/openab-pty/node\" \"$HOME/.local/share/art-term/openab-pty/{}\" {} {}\n",
-                    version.history_script(), channel.key, channel.nonce
-                )
+                        "exec \"{}\" \"{}\" {} {}\n",
+                        super::pty_path("node"),
+                        super::pty_path(version.history_script()),
+                        channel.key,
+                        channel.nonce
+                    )
                     .as_bytes(),
                 )?;
             let value = channel.receive(true).await?;
@@ -248,7 +252,11 @@ impl HistoryChannel {
                 .filter(|s| hex(s, 32))
                 .ok_or(SessionError::Protocol)?;
             channel.instance = instance.into();
-            channel.native_viewport = match value.get("nativeViewport") { None => false, Some(v) if v.as_u64() == Some(1) => true, _ => return Err(SessionError::Protocol) };
+            channel.native_viewport = match value.get("nativeViewport") {
+                None => false,
+                Some(v) if v.as_u64() == Some(1) => true,
+                _ => return Err(SessionError::Protocol),
+            };
             Ok(())
         })
         .await

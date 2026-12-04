@@ -467,7 +467,10 @@ pub(super) async fn exchange_with_nonce(
     nonce: &str,
 ) -> Result<BrokerStatus, SessionError> {
     use base64::Engine;
-    let command = format!("exec python3 \"$HOME/.local/share/art-term/tools/instance_bridge.py\" control --binding {binding} --nonce {nonce}\n");
+    let command = format!(
+        "exec python3 \"{}\" control --binding {binding} --nonce {nonce}\n",
+        super::tools_path("instance_bridge.py")
+    );
     handle.write(command.as_bytes())?;
     let ready = format!("ARTTERM_TOOLS_READY:{nonce}");
     let result = format!("ARTTERM_TOOLS_RESULT:{nonce}:");

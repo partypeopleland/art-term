@@ -20,10 +20,13 @@ use crate::secret::Secret;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-/// Fixed launcher contract shared with the host installer. The nonce is a
-/// framing tag, never a credential; the command line itself contains no
-/// marker text, so a PTY echo can never forge one.
-const LAUNCHER: &str = "python3 \"$HOME/.local/share/art-term/openab-pty/preview.py\"";
+/// Fixed launcher contract shared with the host installer: the helper
+/// lives under the install-relative `PTY_DIR` root (see `openab/mod.rs`).
+/// The nonce is a framing tag, never a credential; the command line
+/// itself contains no marker text, so a PTY echo can never forge one.
+fn launcher() -> String {
+    format!("python3 \"{}\"", super::pty_path("preview.py"))
+}
 /// Total PTY output bound for one operation (contract: ≤ 16 MiB).
 const STREAM_LIMIT: usize = 16 * 1024 * 1024;
 /// One absolute deadline covering the whole create→attach→collect
@@ -31,7 +34,7 @@ const STREAM_LIMIT: usize = 16 * 1024 * 1024;
 const OPERATION_DEADLINE: Duration = Duration::from_secs(60);
 
 fn launcher_command(action: &str, nonce: &str) -> String {
-    format!("{LAUNCHER} {action} {nonce}\n")
+    format!("{} {action} {nonce}\n", launcher())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
