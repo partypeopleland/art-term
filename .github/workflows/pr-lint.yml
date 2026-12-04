@@ -1,0 +1,24 @@
+name: PR Format Check
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-body-lint:
+    name: PR Format Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run PR checker self-tests
+        run: python3 .github/scripts/test_check_pr_body.py -v
+
+      - name: Validate 5-section PR body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 .github/scripts/check_pr_body.py
