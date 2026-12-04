@@ -584,4 +584,235 @@ mod tests {
             r#"{"id":"screen","name":"Fixture","op":"configure","revision":3,"token":"token-1","url":"https://fixture.example/mcp"}"#
         );
     }
+
+    fn target(id: &str, revision: u64, generation: u64) -> BrokerTarget {
+        BrokerTarget {
+            id: id.into(),
+            revision,
+            generation,
+        }
+    }
+    fn assigned(id: &str) -> Option<BrokerTarget> {
+        Some(target(id, 3, 7))
+    }
+    fn status(
+        targets: Vec<Option<BrokerTarget>>,
+        urls: Option<Vec<Option<String>>>,
+    ) -> BrokerStatus {
+        BrokerStatus {
+            adapters: targets.len(),
+            targets,
+            urls,
+        }
+    }
+    fn desktop(id: &str, revision: u64, url: &str) -> DesktopProfile {
+        DesktopProfile {
+            id: id.into(),
+            revision,
+            name: format!("Desk {id}"),
+            mcp_url: url.into(),
+            token_present: true,
+        }
+    }
+
+    #[test]
+    fn status_parse_requires_object_shape_and_valid_targets() {
+        for raw in ["[]", "null", "true", "\"x\"", "42"] {
+            assert!(BrokerStatus::parse_status(raw).is_err(), "accepted {raw}");
+        }
+        let parsed =
+            BrokerStatus::parse_status(r#"{"ok":true,"adapters":1,"targets":[null]}"#).unwrap();
+        assert!(parsed.is_cleared());
+        for raw in [
+            r#"{"ok":false,"adapters":1,"targets":[null]}"#,
+            r#"{"ok":true,"adapters":2,"targets":[null]}"#,
+            r#"{"ok":true,"adapters":1,"targets":[["s",1,2]]}"#,
+            r#"{"ok":true,"adapters":1,"targets":[{"id":"s","revision":0,"generation":1}]}"#,
+            r#"{"ok":true,"adapters":1,"targets":[{"id":"s","revision":1,"generation":0}]}"#,
+            r#"{"ok":true,"adapters":1,"targets":[null],"urls":null}"#,
+            r#"{"ok":true,"adapters":1,"targets":[null],"urls":[]}"#,
+            r#"{"ok":true,"adapters":1,"targets":[null],"urls":["u","v"]}"#,
+            r#"{"ok":true,"adapters":1,"targets":[null],"urls":[0]}"#,
+        ] {
+            assert!(BrokerStatus::parse_status(raw).is_err(), "accepted {raw}");
+        }
+        // `urls` omitted by older brokers stays valid; explicit null entries
+        // inside the array are the "no source" marker.
+        let parsed = BrokerStatus::parse_status(
+            r#"{"ok":true,"adapters":2,"targets":[{"id":"s","revision":1,"generation":2},null],"urls":[null,"https://s.example/mcp"]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.adapters, 2);
+        assert!(parsed.targets()[1].is_none());
+    }
+
+    #[test]
+    fn broker_target_requires_the_named_field_object() {
+        let parsed: BrokerTarget =
+            serde_json::from_value(serde_json::json!({"id":"s","revision":1,"generation":2}))
+                .unwrap();
+        assert_eq!(parsed, target("s", 1, 2));
+        for value in [
+            serde_json::json!(["s", 1, 2]),
+            serde_json::json!({"id":"s","revision":1,"generation":2,"extra":0}),
+            serde_json::json!({"id":"s","revision":1}),
+        ] {
+            assert!(serde_json::from_value::<BrokerTarget>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn status_helpers_compare_assignments() {
+        let profile = desktop("screen-a", 3, "https://a.example/mcp");
+        let assigned_status = status(vec![assigned("screen-a")], None);
+        assert!(assigned_status.confirms_profile(&profile));
+        assert!(!assigned_status.is_cleared());
+        assert!(!assigned_status.confirms_profile(&desktop(
+            "screen-b",
+            3,
+            "https://b.example/mcp"
+        )));
+        assert!(assigned_status.matches_verified(&assigned_status));
+        let cleared = status(vec![None], None);
+        assert!(cleared.is_cleared());
+        assert!(!cleared.confirms_profile(&profile));
+        assert!(!cleared.matches_verified(&assigned_status));
+    }
+
+    #[test]
+    fn restore_plan_rejects_inconsistent_or_unverifiable_assignments() {
+        // No assignment at all resolves to "nothing to restore".
+        assert!(RestorePlan::resolve(&status(vec![], None), &[])
+            .unwrap()
+            .is_none());
+        assert!(RestorePlan::resolve(&status(vec![None, None], None), &[])
+            .unwrap()
+            .is_none());
+        let desktops = vec![desktop("screen-a", 3, "https://a.example/mcp")];
+        // Mixed present/absent or divergent targets are inconsistent.
+        for targets in [
+            vec![assigned("screen-a"), None],
+            vec![assigned("screen-a"), assigned("screen-b")],
+            vec![
+                Some(target("screen-a", 3, 7)),
+                Some(target("screen-a", 4, 7)),
+            ],
+        ] {
+            assert_eq!(
+                RestorePlan::resolve(&status(targets, None), &desktops),
+                Err(RestoreError::Inconsistent)
+            );
+        }
+        // Divergent or partial source URLs are inconsistent too.
+        let uniform = vec![assigned("screen-a"), assigned("screen-a")];
+        for urls in [
+            Some(vec![
+                Some("https://a.example/mcp".to_string()),
+                Some("https://b.example/mcp".to_string()),
+            ]),
+            Some(vec![Some("https://a.example/mcp".to_string()), None]),
+        ] {
+            assert_eq!(
+                RestorePlan::resolve(&status(uniform.clone(), urls), &desktops),
+                Err(RestoreError::Inconsistent)
+            );
+        }
+        // A local id hit must agree on revision and, when the broker reports
+        // a source URL, on the URL as well.
+        let plan = RestorePlan::resolve(&status(vec![assigned("screen-a")], None), &desktops)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.profile().id, "screen-a");
+        assert_eq!(
+            plan.expected_targets(),
+            [target("screen-a", 3, 7)].as_slice()
+        );
+        assert_eq!(
+            RestorePlan::resolve(
+                &status(vec![assigned("screen-a")], None),
+                &[desktop("screen-a", 4, "https://a.example/mcp")]
+            ),
+            Err(RestoreError::RevisionMismatch)
+        );
+        assert_eq!(
+            RestorePlan::resolve(
+                &status(
+                    vec![assigned("screen-a")],
+                    Some(vec![Some("https://other.example/mcp".to_string())])
+                ),
+                &desktops
+            ),
+            Err(RestoreError::SourceMismatch)
+        );
+        // Without a local id the broker URL is the only way back: absent or
+        // ambiguous matches cannot be restored.
+        assert_eq!(
+            RestorePlan::resolve(&status(vec![assigned("screen-b")], None), &desktops),
+            Err(RestoreError::Unverifiable)
+        );
+        assert_eq!(
+            RestorePlan::resolve(
+                &status(
+                    vec![assigned("screen-b")],
+                    Some(vec![Some("https://missing.example/mcp".to_string())])
+                ),
+                &desktops
+            ),
+            Err(RestoreError::UnknownDesktop)
+        );
+        let twins = vec![
+            desktop("screen-b", 3, "https://shared.example/mcp"),
+            desktop("screen-c", 3, "https://shared.example/mcp"),
+        ];
+        assert_eq!(
+            RestorePlan::resolve(
+                &status(
+                    vec![assigned("screen-b")],
+                    Some(vec![Some("https://shared.example/mcp".to_string())])
+                ),
+                &twins
+            ),
+            Err(RestoreError::UnknownDesktop)
+        );
+        let plan = RestorePlan::resolve(
+            &status(
+                vec![assigned("screen-b")],
+                Some(vec![Some("https://shared.example/mcp".to_string())]),
+            ),
+            &[desktop("screen-b", 3, "https://shared.example/mcp")],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.profile().id, "screen-b");
+    }
+
+    #[test]
+    fn restore_plan_confirm_requires_unchanged_broker_and_profile() {
+        let desktops = vec![desktop("screen-a", 3, "https://a.example/mcp")];
+        let observed = status(vec![assigned("screen-a")], None);
+        let plan = RestorePlan::resolve(&observed, &desktops).unwrap().unwrap();
+        let profile = plan.profile().clone();
+        assert_eq!(plan.confirm(&observed, &profile).unwrap(), profile);
+        // A different generation or a newly reported source URL both count
+        // as the broker assignment having changed.
+        for current in [
+            status(vec![Some(target("screen-a", 3, 8))], None),
+            status(
+                vec![assigned("screen-a")],
+                Some(vec![Some("https://a.example/mcp".to_string())]),
+            ),
+        ] {
+            let plan = RestorePlan::resolve(&observed, &desktops).unwrap().unwrap();
+            assert_eq!(
+                plan.confirm(&current, &profile),
+                Err(RestoreError::TargetsChanged)
+            );
+        }
+        // The local profile moving under the plan is a separate failure.
+        let plan = RestorePlan::resolve(&observed, &desktops).unwrap().unwrap();
+        assert_eq!(
+            plan.confirm(&observed, &desktop("screen-a", 4, "https://a.example/mcp")),
+            Err(RestoreError::ProfileChanged)
+        );
+    }
 }
