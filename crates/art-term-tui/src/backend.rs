@@ -167,24 +167,7 @@ impl Connector {
     fn new() -> Result<Self> {
         #[cfg(all(debug_assertions, feature = "openab-fixture"))]
         {
-            let ca = match std::env::var_os("ART_TERM_OPENAB_FIXTURE_CA") {
-                None => None,
-                Some(path) => {
-                    let path = PathBuf::from(path);
-                    let metadata =
-                        std::fs::symlink_metadata(&path).map_err(|_| ApiError::Storage)?;
-                    if !path.is_absolute()
-                        || !metadata.is_file()
-                        || metadata.file_type().is_symlink()
-                        || metadata.len() > 65536
-                    {
-                        return Err(ApiError::Storage.into());
-                    }
-                    Some(Arc::new(
-                        std::fs::read(path).map_err(|_| ApiError::Storage)?,
-                    ))
-                }
-            };
+            let ca = art_term_core::openab::api::fixture_ca_from_env()?.map(Arc::new);
             Ok(Self { ca })
         }
         #[cfg(not(all(debug_assertions, feature = "openab-fixture")))]

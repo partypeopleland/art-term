@@ -307,6 +307,28 @@ impl AdminClient {
         Ok(())
     }
 }
+/// Debug-fixture CA file named by `ART_TERM_OPENAB_FIXTURE_CA`,
+/// shared verbatim by the desktop GUI and TUI embedders: the path
+/// must be absolute and the target a plain non-symlink file of at
+/// most 64 KiB. Android loads its own operator-root copy through a
+/// `O_NOFOLLOW` descriptor instead — different path source and
+/// open semantics — so it keeps its own loader.
+#[cfg(all(debug_assertions, feature = "openab-fixture"))]
+pub fn fixture_ca_from_env() -> Result<Option<Vec<u8>>, ApiError> {
+    let Some(value) = std::env::var_os("ART_TERM_OPENAB_FIXTURE_CA") else {
+        return Ok(None);
+    };
+    let path = std::path::PathBuf::from(value);
+    let metadata = std::fs::symlink_metadata(&path).map_err(|_| ApiError::Storage)?;
+    if !path.is_absolute()
+        || !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > 65536
+    {
+        return Err(ApiError::Storage);
+    }
+    Ok(Some(std::fs::read(path).map_err(|_| ApiError::Storage)?))
+}
 fn parse_list(bytes: &[u8]) -> Result<SessionList, ApiError> {
     let list: SessionList = serde_json::from_slice(bytes).map_err(|_| ApiError::Protocol)?;
     if list.sessions.len() > 128 {
