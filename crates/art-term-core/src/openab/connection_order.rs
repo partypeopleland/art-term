@@ -84,3 +84,63 @@ impl HostStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn permutation_rejects_stale_expected_order() {
+        let current = ids(&["a", "b"]);
+        // expected must equal the live order exactly — any drift is a
+        // concurrent-edit signal, not a reorder request.
+        for expected in [ids(&["b", "a"]), ids(&["a"]), ids(&["a", "b", "c"])] {
+            assert_eq!(
+                permutation(&current, &expected, &ids(&["a", "b"])),
+                Err(ApiError::StateChanged)
+            );
+        }
+    }
+
+    #[test]
+    fn permutation_rejects_mismatched_duplicate_or_unknown_desired() {
+        let current = ids(&["a", "b", "c"]);
+        for desired in [
+            ids(&["a", "b"]),           // shorter than current
+            ids(&["a", "b", "c", "d"]), // longer than current
+            ids(&["a", "a", "c"]),      // duplicate
+            ids(&["a", "b", "x"]),      // unknown id
+            ids(&["a", "b", "a"]),      // duplicate of a known id
+        ] {
+            assert_eq!(
+                permutation(&current, &current, &desired),
+                Err(ApiError::Protocol),
+                "accepted {desired:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn permutation_maps_desired_order_to_current_indexes() {
+        let current = ids(&["a", "b", "c"]);
+        // Reversing and rotating both resolve to positions in `current`,
+        // so callers can reorder records without id lookups per slot.
+        assert_eq!(
+            permutation(&current, &current, &ids(&["c", "b", "a"])).unwrap(),
+            vec![2, 1, 0]
+        );
+        assert_eq!(
+            permutation(&current, &current, &ids(&["b", "c", "a"])).unwrap(),
+            vec![1, 2, 0]
+        );
+        // Identity order is a valid no-op permutation.
+        assert_eq!(
+            permutation(&current, &current, &current).unwrap(),
+            vec![0, 1, 2]
+        );
+    }
+}
