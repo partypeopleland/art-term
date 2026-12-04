@@ -760,6 +760,8 @@ mod tests {
             ),
             Err(RestoreError::UnknownDesktop)
         );
+        // URL fallback only runs when no local id matches: one desktop per
+        // URL resolves, two desktops sharing it cannot.
         let twins = vec![
             desktop("screen-b", 3, "https://shared.example/mcp"),
             desktop("screen-c", 3, "https://shared.example/mcp"),
@@ -767,7 +769,7 @@ mod tests {
         assert_eq!(
             RestorePlan::resolve(
                 &status(
-                    vec![assigned("screen-b")],
+                    vec![assigned("screen-x")],
                     Some(vec![Some("https://shared.example/mcp".to_string())])
                 ),
                 &twins
@@ -776,7 +778,7 @@ mod tests {
         );
         let plan = RestorePlan::resolve(
             &status(
-                vec![assigned("screen-b")],
+                vec![assigned("screen-x")],
                 Some(vec![Some("https://shared.example/mcp".to_string())]),
             ),
             &[desktop("screen-b", 3, "https://shared.example/mcp")],
