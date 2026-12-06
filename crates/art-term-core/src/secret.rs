@@ -65,3 +65,54 @@ pub trait CredentialCipher: Send + Sync {
     fn seal(&self, secret: &Secret, context: &CredentialContext) -> Result<Vec<u8>, SecretError>;
     fn unseal(&self, bytes: &[u8], context: &CredentialContext) -> Result<Secret, SecretError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_format_boundaries() {
+        assert!(Secret::new(String::new()).is_err());
+        assert!(Secret::new("x".repeat(1024)).is_ok());
+        assert!(Secret::new("x".repeat(1025)).is_err());
+        for bad in ["has space", "has\ttab", "has\nnewline", "del\u{7f}"] {
+            assert!(Secret::new(bad.into()).is_err(), "accepted {bad:?}");
+        }
+        // The byte rule rejects ASCII control bytes, space and DEL;
+        // non-ASCII credentials stay valid.
+        assert!(Secret::new("密".into()).is_ok());
+        assert_eq!(Secret::new("token".into()).unwrap().expose(), "token");
+    }
+
+    #[test]
+    fn credential_context_binds_every_field() {
+        let base = CredentialContext {
+            schema: 1,
+            host_id: "host".into(),
+            origin: "https://a.example/".into(),
+            revision: 1,
+        };
+        let expected = base.authenticated_bytes();
+        for variant in [
+            CredentialContext {
+                schema: 2,
+                ..base.clone()
+            },
+            CredentialContext {
+                host_id: "other".into(),
+                ..base.clone()
+            },
+            CredentialContext {
+                origin: "https://b.example/".into(),
+                ..base.clone()
+            },
+            CredentialContext {
+                revision: 2,
+                ..base.clone()
+            },
+        ] {
+            assert_ne!(variant.authenticated_bytes(), expected);
+        }
+        assert_eq!(base.authenticated_bytes(), expected);
+    }
+}
