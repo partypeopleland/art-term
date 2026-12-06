@@ -263,7 +263,7 @@ class InstallerTests(unittest.TestCase):
         sock = socket.create_connection(("127.0.0.1", PORT), timeout=5)
         sock.settimeout(5)
         try:
-            request = (f"GET /pty/fixture HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\n"
+            request = (f"GET /pty/fixture?since=0 HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\n"
                        f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                        f"Sec-WebSocket-Version: 13\r\nAuthorization: Bearer {token}\r\n\r\n")
             sock.sendall(request.encode())
@@ -272,6 +272,9 @@ class InstallerTests(unittest.TestCase):
                 response += sock.recv(4096)
             header, pending = response.split(b"\r\n\r\n", 1)
             self.assertIn(b"101 Switching Protocols", header)
+            opcode, notice, pending = self.ws_recv(sock, pending)
+            self.assertEqual(opcode, 1)
+            self.assertEqual(json.loads(notice).get('type'), 'attach-notice')
             self.ws_send(sock, 1, json.dumps({"v": 1, "type": "resize", "cols": 100, "rows": 35}).encode())
             self.ws_send(sock, 2, b"stty size\n")
             self.ws_send(sock, 2, b"printf '\\x4d\\x59\\x43\\x4c\\x49\\x5f\\x50\\x54\\x59\\x5f\\x53\\x4d\\x4f\\x4b\\x45\\x5f\\x4f\\x4b\\n'\n")
@@ -281,7 +284,7 @@ class InstallerTests(unittest.TestCase):
             while time.monotonic() < deadline:
                 opcode, data, pending = self.ws_recv(sock, pending)
                 if opcode == 2:
-                    found |= b"ARTTERM_PTY_SMOKE_OK" in data
+                    found |= b"MYCLI_PTY_SMOKE_OK" in data
                     sized |= b"35 100" in data
                     if found and sized:
                         break

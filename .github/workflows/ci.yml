@@ -38,6 +38,9 @@ jobs:
       - name: Test
         run: npm --prefix apps/client test
 
+      - name: Test report adapter
+        run: python3 scripts/test-test-report.py
+
   rust:
     # 範圍：不依賴 Tauri／WebView 系統套件的 core 與 Linux TUI。
     # GUI 與 Android 外掛 crate 由發版流程建置，這裡不涵蓋。
