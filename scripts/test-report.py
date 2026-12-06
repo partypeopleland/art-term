@@ -64,7 +64,7 @@ def vitest_rows(log: str) -> list[dict[str, str]]:
     for line in log.splitlines():
         plain = re.sub(r'\x1b\[[0-9;]*m', '', line).strip()
         match = re.match(r'^[✓✔×✕] (.+?)(?: \d+ms)?$', plain)
-        if not match or 'test files' in plain.lower() or 'tests ' in plain.lower():
+        if not match:
             continue
         label = match.group(1)
         # Vitest verbose prints nested suites with ` > ` and a final test name.
@@ -83,6 +83,13 @@ def run_command(command: list[str], scratch: Path) -> tuple[int, str]:
         return result.returncode, result.stdout
     except OSError as exc:
         return 127, f'{type(exc).__name__}: {exc}'
+
+
+def read_step_log(path: Path) -> str:
+    """PowerShell 5.1 redirection writes UTF-16 logs; newer runners use UTF-8."""
+    content = path.read_bytes()
+    encoding = 'utf-16' if content.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+    return content.decode(encoding, errors='replace')
 
 
 def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]], str]:
@@ -115,6 +122,8 @@ def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]]
         return [], f'無法讀取本次結果：{type(exc).__name__}'
     rows = []
     if platform == 'host':
+        if not data.get('passed'):
+            rows.append(row('Linux Host', '整體結果', 'FAIL', str(data.get('failure') or 'Host 回歸未通過')))
         for name, item in data.get('cases', {}).items():
             passed = bool(item.get('passed')) if isinstance(item, dict) else bool(item)
             rows.append(row('Linux Host', name, 'PASS' if passed else 'FAIL',
@@ -135,17 +144,18 @@ def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]]
             code = step.get('exitCode', -1)
             recovered = step.get('recoveredBy')
             log_path = Path(step.get('log', ''))
+            log = read_step_log(log_path) if log_path.is_file() else ''
             detail = ''
-            if code != 0 and not recovered and log_path.is_file():
-                detail = tail_error(log_path.read_text(encoding='utf-8', errors='replace'))
+            if code != 0 and not recovered and log:
+                detail = tail_error(log)
             if recovered:
                 detail = f'初始步驟 exit {code}；由 {recovered} 成功接續。'
             rows.append(row('回歸步驟', name, 'PASS' if code == 0 or recovered else 'FAIL',
                             detail or (f'exit {code}' if code != 0 else '')))
-            if name == 'frontend-tests' and log_path.is_file():
-                rows.extend(vitest_rows(log_path.read_text(encoding='utf-8', errors='replace')))
-            if name in ('native-e2e', 'android-native-e2e') and log_path.is_file():
-                rows.extend(nested_native_rows(log_path.read_text(encoding='utf-8', errors='replace')))
+            if name == 'frontend-tests' and log:
+                rows.extend(vitest_rows(log))
+            if name in ('native-e2e', 'android-native-e2e') and log:
+                rows.extend(nested_native_rows(log))
         if not data.get('passed'):
             rows.append(row('回歸步驟', '整體結果', 'FAIL', str(data.get('failure', '原生回歸未通過'))))
     return rows, ''

@@ -17,9 +17,11 @@ class ReportTests(unittest.TestCase):
         output = ' ✓ tests/terminal.test.ts > terminal > accepts Unicode 7ms\n'
         output += ' × tests/terminal.test.ts > terminal > rejects stale 3ms\n'
         output += ' Test Files  1 failed (1)\n'
+        output += ' ✓ tests/terminal.test.ts > terminal > handles tests in name 2ms\n'
         rows = report.vitest_rows(output)
         self.assertEqual([(r['name'], r['status']) for r in rows],
-                         [('accepts Unicode', 'PASS'), ('rejects stale', 'FAIL')])
+                         [('accepts Unicode', 'PASS'), ('rejects stale', 'FAIL'),
+                          ('handles tests in name', 'PASS')])
 
     def test_render_escapes_failure_and_marks_other_platforms_unrun(self):
         results = {p: [report.row('scope', 'not selected', 'NOT_RUN')] for p in report.PLATFORMS}
@@ -56,6 +58,55 @@ class ReportTests(unittest.TestCase):
                 self.assertIn(('A-CRUD', 'PASS'), [(r['name'], r['status']) for r in rows])
                 self.assertIn(('A-TERM', 'FAIL'), [(r['name'], r['status']) for r in rows])
                 self.assertIn(('A-SAF', 'NOT_RUN'), [(r['name'], r['status']) for r in rows])
+            finally:
+                report.ROOT = original
+
+    def test_utf16_powershell_logs_keep_cases_and_errors(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                nested_path = target / 'native-result.json'
+                nested_path.write_text(json.dumps({'cases': {
+                    'W-TERM': {'passed': False, 'failure': 'ERROR: 連線中斷'},
+                }}), encoding='utf-8')
+                native_log = target / 'native.log'
+                native_log.write_text(json.dumps({'result': str(nested_path)}) + '\nERROR: 連線中斷',
+                                      encoding='utf-16')
+                frontend_log = target / 'frontend.log'
+                frontend_log.write_text(' ✓ tests/terminal.test.ts > terminal > 中文測試 3ms\n',
+                                        encoding='utf-16')
+                result_path = target / 'result.json'
+                result_path.write_text(json.dumps({'passed': False, 'failure': 'native failed',
+                    'steps': [
+                        {'name': 'frontend-tests', 'exitCode': 0, 'log': str(frontend_log)},
+                        {'name': 'native-e2e', 'exitCode': 1, 'log': str(native_log)},
+                    ]}), encoding='utf-8')
+                rows, error = report.read_native_result('win', f'Result: {result_path}')
+                self.assertEqual(error, '')
+                self.assertIn(('中文測試', 'PASS'), [(r['name'], r['status']) for r in rows])
+                self.assertIn(('W-TERM', 'FAIL'), [(r['name'], r['status']) for r in rows])
+                self.assertTrue(any('ERROR: 連線中斷' in r['error'] for r in rows))
+            finally:
+                report.ROOT = original
+
+    def test_host_failure_before_cases_shows_reason(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                result_path = target / 'result.json'
+                result_path.write_text(json.dumps({'passed': False, 'failure': 'ERROR: PTY unavailable',
+                                                   'cases': {}, 'cleanup': True}), encoding='utf-8')
+                rows, error = report.read_native_result('host', json.dumps({'result': str(result_path)}))
+                self.assertEqual(error, '')
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['status'], 'FAIL')
+                self.assertEqual(rows[0]['error'], 'ERROR: PTY unavailable')
             finally:
                 report.ROOT = original
 
