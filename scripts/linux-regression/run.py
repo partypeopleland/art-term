@@ -440,8 +440,17 @@ def main():
                     command += ['--binary', str(harness.binary), '--port', str(free_port())]
                 completed = subprocess.run(command, env={**os.environ, 'TMPDIR': str(harness.tmp)}, capture_output=True, timeout=240)
                 summary = re.search(rb'Ran (\d+) tests? in ', completed.stderr)
+                # Keep the names reported by unittest so the HTML report can
+                # show what actually ran, not only a historical case count.
+                test_cases = []
+                for line in completed.stderr.decode('utf-8', errors='replace').splitlines():
+                    match = re.match(r'^(test_\S+) \(([^)]+)\) \.\.\. (ok|FAIL|ERROR)$', line)
+                    if match:
+                        test_cases.append({'name': match[1], 'module': match[2].rsplit('.', 1)[0],
+                                           'status': 'PASS' if match[3] == 'ok' else 'FAIL'})
                 checks.append({'script': script, 'passed': completed.returncode == 0, 'exitCode': completed.returncode,
-                               'testsRun': int(summary[1]) if summary else None})
+                               'testsRun': int(summary[1]) if summary else None, 'tests': test_cases,
+                               'error': completed.stderr.decode('utf-8', errors='replace')[-4000:] if completed.returncode else ''})
                 require(completed.returncode == 0, 'Host fixture failed: ' + script)
             result['cases']['L-HOST']['passed'] = True
         result['passed'] = True

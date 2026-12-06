@@ -80,7 +80,7 @@ try {
     }
     if ($Suite -ne 'E2E') {
         Invoke-RegressionCheck 'frontend-typecheck' 'npm.cmd' @('--prefix', 'apps/client', 'run', 'typecheck')
-        Invoke-RegressionCheck 'frontend-tests' 'npm.cmd' @('--prefix', 'apps/client', 'test')
+        Invoke-RegressionCheck 'frontend-tests' 'npm.cmd' @('--prefix', 'apps/client', 'test', '--', '--reporter=verbose')
         Invoke-RegressionCheck 'rust-format' 'cargo' @('fmt', '--all', '--check')
         Invoke-RegressionCheck 'rust-tests' 'cargo' @('test', '--workspace', '--locked')
         Invoke-RegressionCheck 'gui-check' 'cargo' @('check', '-p', 'art-term-gui', '--locked')
