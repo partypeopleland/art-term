@@ -382,4 +382,97 @@ mod wire_tests {
             assert!(validate_session_name(name).is_err());
         }
     }
+
+    fn session_json(name: &str, generation: u64, tier: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "generation": generation,
+            "alive": true,
+            "attached": false,
+            "bytes_written": 0,
+            "tier": tier,
+            "teardown_best_effort": true,
+            "absolute_ttl_best_effort": true,
+        })
+    }
+
+    fn list_bytes(sessions: Vec<serde_json::Value>) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"sessions": sessions, "draining": false})).unwrap()
+    }
+
+    #[test]
+    fn parse_list_rejects_bad_generation_names_and_tiers() {
+        // generation 0 is never a live runtime generation.
+        assert!(parse_list(&list_bytes(vec![session_json("fixture", 0, "tier1")])).is_err());
+        // tier is display metadata bounded to 128 bytes and control-free.
+        assert!(parse_list(&list_bytes(vec![session_json(
+            "fixture",
+            1,
+            &"t".repeat(129)
+        )]))
+        .is_err());
+        assert!(parse_list(&list_bytes(vec![session_json("fixture", 1, "ti\tn")])).is_err());
+        assert!(parse_list(&list_bytes(vec![session_json(
+            "fixture",
+            1,
+            &"界".repeat(43)
+        )]))
+        .is_err());
+        // Exactly at the bounds stays valid.
+        assert!(parse_list(&list_bytes(vec![session_json(
+            "fixture",
+            1,
+            &"t".repeat(128)
+        )]))
+        .is_ok());
+        // An invalid remote name fails the same session-name contract.
+        assert!(parse_list(&list_bytes(vec![session_json("Bad Name", 1, "tier1")])).is_err());
+    }
+
+    #[test]
+    fn parse_grant_enforces_session_token_shape_and_expiry() {
+        let token = "a".repeat(64);
+        let grant = |session: &str, generation: u64, token: &str, expires: u64| {
+            serde_json::to_vec(&serde_json::json!({
+                "session": session,
+                "generation": generation,
+                "token": token,
+                "token_expires_in_secs": expires,
+            }))
+            .unwrap()
+        };
+        assert!(parse_grant(&grant("fixture", 1, &token, 100), "fixture").is_ok());
+        for bytes in [
+            // Wrong session, dead generation, missing expiry.
+            grant("other", 1, &token, 100),
+            grant("fixture", 0, &token, 100),
+            grant("fixture", 1, &token, 0),
+            // Token must be exactly 64 ASCII hex chars.
+            grant("fixture", 1, &"a".repeat(63), 100),
+            grant("fixture", 1, &"a".repeat(65), 100),
+            grant("fixture", 1, &"g".repeat(64), 100),
+        ] {
+            assert!(parse_grant(&bytes, "fixture").is_err());
+        }
+        // A malformed token fails Secret::new before the hex check.
+        assert!(parse_grant(&grant("fixture", 1, "has space", 100), "fixture").is_err());
+    }
+
+    #[test]
+    fn status_error_maps_the_admin_contract() {
+        for (code, expected) in [
+            (401, ApiError::Auth),
+            (403, ApiError::Auth),
+            (404, ApiError::SessionMissing),
+            (409, ApiError::StateChanged),
+            (429, ApiError::Throttled),
+            (502, ApiError::GatewayUnavailable),
+            (503, ApiError::Capacity),
+            (504, ApiError::GatewayUnavailable),
+            (500, ApiError::Protocol),
+            (418, ApiError::Protocol),
+        ] {
+            assert_eq!(status_error(StatusCode::from_u16(code).unwrap()), expected);
+        }
+    }
 }
