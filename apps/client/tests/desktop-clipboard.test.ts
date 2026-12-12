@@ -83,6 +83,23 @@ describe('Windows terminal clipboard', () => {
     await vi.waitFor(() => expect(s.send).toHaveBeenCalledWith(s.tab, 'echo 中文'))
   })
 
+  it('intercepts native paste and shares the terminal clipboard rules', () => {
+    const s = setup()
+    const paste = (text: string) => ({
+      clipboardData: { getData: () => text },
+      preventDefault: vi.fn(),
+      stopImmediatePropagation: vi.fn()
+    }) as unknown as ClipboardEvent
+    const safe = paste('one\ntwo')
+    s.clipboard.handlePaste(safe)
+    expect(safe.preventDefault).toHaveBeenCalledOnce()
+    expect(safe.stopImmediatePropagation).toHaveBeenCalledOnce()
+    expect(s.send).toHaveBeenCalledExactlyOnceWith(s.tab, 'one\x16\ntwo')
+    s.clipboard.handlePaste(paste('text\x1b[201~'))
+    expect(s.send).toHaveBeenCalledOnce()
+    expect(s.notice).toHaveBeenCalledOnce()
+  })
+
   it('quotes both characters of CRLF in the no-bracketed path', async () => {
     const s = setup()
     s.readText.mockResolvedValue('one\r\ntwo\r\n')

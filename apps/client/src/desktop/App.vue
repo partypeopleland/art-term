@@ -125,6 +125,9 @@ function onGlobalKey(event: KeyboardEvent): void {
   if (target?.closest('.xterm') && clipboard.handleKey(event)) return
   controller.handleKey(event)
 }
+function onTerminalPaste(event: ClipboardEvent): void {
+  if (event.target instanceof HTMLElement && event.target.closest('.xterm')) clipboard.handlePaste(event)
+}
 function visibility(): void {
   documentHidden.value = document.hidden
   if (document.hidden) { sizing.end(); screenPickerOpen.value = false; voice.cancel('background') }
@@ -199,7 +202,7 @@ const statusText = computed(() => !paneTab.value ? '未連線' : paneTab.value.s
       <button class="btn" data-testid="desktop-settings" aria-label="全域設定" :disabled="transferPicker" :aria-pressed="page === 'settings'" @click="showSettings()">⚙ 設定</button>
     </header>
     <div class="workspace-body">
-      <div ref="workspace" v-show="page === 'workspace'" class="desktop-workspace" data-testid="desktop-workspace-layout">
+      <div ref="workspace" v-show="page === 'workspace'" class="desktop-workspace" data-testid="desktop-workspace-layout" @paste.capture="onTerminalPaste">
       <aside class="desktop-sidebar" aria-label="連線與桌面" :style="{ width: `${sidebarWidth}px` }">
       <section class="desktop-main-page" aria-label="連線主畫面">
         <div class="desktop-page-heading"><div><span class="desktop-eyebrow">YOUR WORKSPACE</span><h1>連接你的工作空間</h1><p>選擇既有 Shell，或建立新的工作。</p></div></div>

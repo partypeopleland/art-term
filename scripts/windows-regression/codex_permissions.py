@@ -19,6 +19,7 @@ from selenium.webdriver.common.proxy import Proxy, ProxyType
 from selenium.webdriver.remote.client_config import ClientConfig
 
 import webview
+from run import add_connection
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -218,22 +219,11 @@ class WindowsSurface:
 
     def setup(self):
         app, runtime = self.app, self.runtime
-        app.manage()
-        app.fill('name', 'Owned Codex Runtime')
-        app.fill('base-url', runtime.gateway.origin)
-        app.fill('credential', runtime.harness.credential)
-        app.click('儲存', '[data-testid=runtime-host-form] button')
-        app.wait(lambda: len(app.profiles()) == 1)
-        app.settings()
-        self.ids = []
-        for service in runtime.services:
-            app.fill('screen-name', 'Screen ' + service.name)
-            app.fill('screen-url', service.url)
-            app.fill('screen-token', service.token)
-            app.click('儲存 Screen', '[data-testid=screen-form] button')
-            app.wait(lambda: len(app.screens()) == len(self.ids) + 1)
-            app.wait(lambda: app.node('screen-name').is_enabled())
-            self.ids.append(next(s['id'] for s in app.screens() if s['name'] == 'Screen ' + service.name))
+        add_connection(app, 'host', 'Owned Codex Runtime', runtime.gateway.origin, runtime.harness.credential)
+        self.ids = [
+            add_connection(app, 'screen', 'Screen ' + service.name, service.url, service.token)['id']
+            for service in runtime.services
+        ]
         app.main_page()
         app.wait(lambda: next((e for e in app.find('.new-connection') if e.is_enabled() and e.is_displayed()), None)).click()
         app.wait(lambda: self.live() and 'ARTTERM_TUI_READY>' in self.text(), 45)

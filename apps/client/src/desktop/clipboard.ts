@@ -40,6 +40,10 @@ export function createDesktopClipboard(deps: DesktopClipboardDeps) {
     let text: string
     try { text = await deps.readText() }
     catch { deps.notice('無法讀取剪貼簿'); return }
+    sendPaste(tab, text)
+  }
+
+  function sendPaste(tab: TabState, text: string): void {
     if (!text || !isLive(tab) || deps.activeTab() !== tab) return
     const encoded = encodeTerminalPaste(text, tab.term!.bracketedPasteMode?.() ?? false)
     if (encoded === null) {
@@ -47,6 +51,13 @@ export function createDesktopClipboard(deps: DesktopClipboardDeps) {
       return
     }
     deps.send(tab, encoded)
+  }
+
+  function handlePaste(event: ClipboardEvent): void {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    const tab = deps.activeTab()
+    if (isLive(tab)) sendPaste(tab, event.clipboardData?.getData('text/plain') ?? '')
   }
 
   function handleKey(event: KeyboardEvent): boolean {
@@ -67,5 +78,5 @@ export function createDesktopClipboard(deps: DesktopClipboardDeps) {
     return true
   }
 
-  return { handleKey, selectionFinished }
+  return { handleKey, handlePaste, selectionFinished }
 }
