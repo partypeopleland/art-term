@@ -92,6 +92,23 @@ def read_step_log(path: Path) -> str:
     return content.decode(encoding, errors='replace')
 
 
+VALID_STATUSES = {'PASS', 'FAIL', 'NOT_RUN'}
+
+
+def normalize_status(value, fallback: str = 'FAIL') -> tuple[str, str]:
+    """Normalize a runner status to PASS/FAIL/NOT_RUN; unknown values fail closed."""
+    if value is None:
+        return fallback, ''
+    raw = str(value).strip()
+    upper = raw.upper()
+    if upper in VALID_STATUSES:
+        return upper, ''
+    lower = raw.lower()
+    if 'not run' in lower or 'not_run' in lower or lower == 'skipped':
+        return 'NOT_RUN', ''
+    return 'FAIL', f'未知狀態：{raw}'
+
+
 def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]], str]:
     """Use only the result path printed by this invocation, never a stale run."""
     result_path = None
@@ -134,8 +151,8 @@ def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]]
                     rows.append(row(name, check.get('script', 'check'), 'PASS' if ok else 'FAIL',
                                     '' if ok else str(check.get('error') or f"exit {check.get('exitCode', '?')}")))
                     for case in check.get('tests', []):
-                        rows.append(row(case.get('module', name), case.get('name', 'test'),
-                                        case.get('status', 'FAIL')))
+                        st, note = normalize_status(case.get('status', 'FAIL'))
+                        rows.append(row(case.get('module', name), case.get('name', 'test'), st, note))
         if not data.get('cleanup'):
             rows.append(row('Linux Host', '測試資源清理', 'FAIL', str(data.get('cleanupFailure', '清理未完成'))))
     else:
@@ -186,16 +203,34 @@ def nested_native_rows(output: str) -> list[dict[str, str]]:
     result = []
     for name, case in cases.items():
         passed = bool(case.get('passed')) if isinstance(case, dict) else bool(case)
-        not_run = isinstance(case, dict) and 'not run' in str(case.get('status', '')).lower()
-        status = 'NOT_RUN' if not_run else 'PASS' if passed else 'FAIL'
+        raw_status = case.get('status') if isinstance(case, dict) else None
+        if raw_status is not None and str(raw_status).strip():
+            status, status_note = normalize_status(raw_status)
+            if status == 'PASS' and not passed:
+                status = 'FAIL'
+        else:
+            status = 'PASS' if passed else 'FAIL'
+            status_note = ''
+        not_run = status == 'NOT_RUN'
         failure = str(case.get('failure', data.get('failure', '案例未通過'))) if isinstance(case, dict) else '案例未通過'
-        result.append(row('原生 E2E', name, status, '' if passed or not_run else failure))
+        detail = '' if status in ('PASS', 'NOT_RUN') else (status_note or failure)
+        result.append(row('原生 E2E', name, status, detail))
         if isinstance(case, dict):
             checks = case.get('checks', [])
             if isinstance(checks, dict):
                 for check_name, value in checks.items():
-                    result.append(row(name, check_name, 'PASS' if passed else 'NOT_RUN',
-                                      '' if value is True else f'觀測值：{value}'))
+                    if value is True:
+                        check_status, check_detail = ('PASS' if passed else 'FAIL'), ''
+                    elif value is False:
+                        check_status, check_detail = 'FAIL', '觀測值：False'
+                    elif isinstance(value, str) and ('not run' in value.lower() or 'not_run' in value.lower()):
+                        check_status, check_detail = 'NOT_RUN', value
+                    elif value is None:
+                        check_status, check_detail = ('NOT_RUN' if not_run else 'FAIL'), '觀測值：None'
+                    else:
+                        check_status = 'NOT_RUN' if not_run else ('PASS' if passed else 'FAIL')
+                        check_detail = f'觀測值：{value}'
+                    result.append(row(name, check_name, check_status, check_detail))
                 continue
             for check in checks:
                 if isinstance(check, dict):

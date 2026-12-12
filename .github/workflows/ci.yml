@@ -128,7 +128,6 @@ jobs:
         run: |
           cargo check --locked -p art-term-gui -p tauri-plugin-mobile-vault -p tauri-plugin-mobile-voice -p tauri-plugin-mobile-history --all-targets
 
-      - name: Test shared GUI sessions
+      - name: Test shared GUI modules
         run: |
-          cargo test --locked -p art-term-gui --bin art-term-gui runtime_sessions::tests
-          cargo test --locked -p art-term-gui --bin art-term-gui voice_text::tests
+          cargo test --locked -p art-term-gui --bin art-term-gui

@@ -473,7 +473,9 @@ describe('mobile App runtime connection list (no Tauri)', () => {
     t.screenshotGate = gate.promise
     m.controller.setActive(tabA.key)
     await flush()
-    expect(t.screenshotCalls.length).toBeGreaterThanOrEqual(2)
+    await vi.waitFor(() => {
+      expect(t.screenshotCalls.length).toBeGreaterThanOrEqual(2)
+    })
     m.controller.setActive(tabB.key)
     gate.resolve()
     t.screenshotGate = null

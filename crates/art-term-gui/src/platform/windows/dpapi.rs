@@ -312,6 +312,14 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"corrupt fixture data");
         // Only the exact task-owned objects; no recursive cleanup.
         fs::remove_file(&path).unwrap();
+        let lock_dir = directory.join(".art-term-lock");
+        if lock_dir.exists() {
+            let lock_file = lock_dir.join("lock");
+            if lock_file.exists() {
+                fs::remove_file(&lock_file).unwrap();
+            }
+            fs::remove_dir(&lock_dir).unwrap();
+        }
         fs::remove_dir(&directory).unwrap();
     }
 }

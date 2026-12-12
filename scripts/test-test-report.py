@@ -110,6 +110,64 @@ class ReportTests(unittest.TestCase):
             finally:
                 report.ROOT = original
 
+    def test_dict_checks_mark_false_as_fail_and_not_run_as_not_run(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                result_path = target / 'result.json'
+                result_path.write_text(json.dumps({'scenarios': {
+                    'screens': {
+                        'passed': True,
+                        'checks': {
+                            'directMcp': True,
+                            'unexpectedFalse': False,
+                            'historyPanel': 'NOT_RUN: manual handoff',
+                            'latencyMs': 42.5,
+                        },
+                    },
+                }}), encoding='utf-8')
+                rows = report.nested_native_rows(json.dumps({'result': str(result_path)}))
+                by_name = {r['name']: r for r in rows}
+                self.assertEqual(by_name['directMcp']['status'], 'PASS')
+                self.assertEqual(by_name['unexpectedFalse']['status'], 'FAIL')
+                self.assertEqual(by_name['historyPanel']['status'], 'NOT_RUN')
+                self.assertEqual(by_name['latencyMs']['status'], 'PASS')
+            finally:
+                report.ROOT = original
+
+    def test_unknown_status_fails_closed_into_fail_count(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                result_path = target / 'result.json'
+                result_path.write_text(json.dumps({
+                    'passed': True,
+                    'cleanup': True,
+                    'cases': {
+                        'L-CUSTOM': {
+                            'passed': True,
+                            'checks': [{
+                                'script': 'custom.py',
+                                'passed': True,
+                                'tests': [{'module': 'm', 'name': 'blocked-case', 'status': 'BLOCKED'}],
+                            }],
+                        },
+                    },
+                }), encoding='utf-8')
+                rows, error = report.read_native_result('host', json.dumps({'result': str(result_path)}))
+                self.assertEqual(error, '')
+                blocked = next(r for r in rows if r['name'] == 'blocked-case')
+                self.assertEqual(blocked['status'], 'FAIL')
+                self.assertIn('BLOCKED', blocked['error'])
+            finally:
+                report.ROOT = original
+
 
 if __name__ == '__main__':
     unittest.main()
