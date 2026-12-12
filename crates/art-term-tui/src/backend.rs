@@ -45,6 +45,7 @@ pub(crate) enum BackendError {
     Session(SessionError),
     Busy,
     InvalidFile,
+    UnsafePaste,
 }
 impl From<ApiError> for BackendError {
     fn from(value: ApiError) -> Self {
@@ -68,6 +69,7 @@ impl fmt::Display for BackendError {
             Self::Session(e) => e.fmt(f),
             Self::Busy => f.write_str("Operation busy or client shutting down"),
             Self::InvalidFile => f.write_str("Transfer file unavailable or invalid"),
+            Self::UnsafePaste => f.write_str("剪貼簿含無法安全貼上的控制字元"),
         }
     }
 }

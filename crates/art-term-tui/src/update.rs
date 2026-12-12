@@ -1,6 +1,11 @@
 use art_term_core::release::{self, ReleaseClient, UpdateStatus};
+use flate2::read::GzDecoder;
 use serde::Deserialize;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+const MAX_TAR_BYTES: u64 = 512 * 1024 * 1024;
 
 fn linux_archive_name(version: &release::ReleaseVersion) -> String {
     format!("art-term-{version}-linux-x86_64.tar.gz")
@@ -125,24 +130,15 @@ pub(crate) async fn install() -> Result<UpdateInstall, String> {
     if manifest.version != version || manifest.archive != archive_name {
         return Err("linux manifest does not match the selected release".to_string());
     }
-    let extract = staging.path().join("extract");
-    std::fs::create_dir_all(&extract).map_err(|error| error.to_string())?;
-    let extracted = tokio::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&extract)
-        .status()
-        .await
-        .map_err(|error| format!("無法執行 tar：{error}"))?;
-    if !extracted.success() {
-        return Err(format!("tar 解壓失敗：{extracted}"));
-    }
-    let bundle = extract.join(format!("art-term-{version}-linux-x86_64"));
-    let new_binary = bundle.join("art-term");
-    if !new_binary.is_file() {
-        return Err("更新封裝內找不到 art-term 執行檔。".to_string());
-    }
+    let new_binary = staging.path().join("art-term");
+    let archive_entry = format!("art-term-{version}-linux-x86_64/art-term");
+    let destination = new_binary.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_binary(&archive_path, &archive_entry, &destination)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("無法讀取更新封裝：{error}"))?;
     let actual = release::sha256_file(&new_binary)
         .await
         .map_err(|error| error.to_string())?;
@@ -154,6 +150,45 @@ pub(crate) async fn install() -> Result<UpdateInstall, String> {
         *guard = Some(version);
     }
     Ok(install)
+}
+
+fn extract_binary(archive: &Path, expected_entry: &str, destination: &Path) -> io::Result<()> {
+    let gzip = GzDecoder::new(File::open(archive)?);
+    let mut archive = tar::Archive::new(gzip.take(MAX_TAR_BYTES));
+    let mut found = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path_bytes().as_ref() != expected_entry.as_bytes() {
+            continue;
+        }
+        if found || !entry.header().entry_type().is_file() || entry.size() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid art-term binary entry",
+            ));
+        }
+        let size = entry.size();
+        let mut binary = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        if io::copy(&mut entry, &mut binary)? != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete art-term binary entry",
+            ));
+        }
+        binary.sync_all()?;
+        found = true;
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing art-term binary entry",
+        ))
+    }
 }
 
 async fn replace_binary(
@@ -196,4 +231,38 @@ async fn replace_binary(
         version: version.to_string(),
         backup,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+
+    #[test]
+    fn update_archive_writes_only_the_selected_regular_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let tar_path = root.path().join("update.tar.gz");
+        let output = root.path().join("candidate");
+        let path = "art-term-0.1.41-linux-x86_64/art-term";
+        let gzip = GzEncoder::new(File::create(&tar_path).unwrap(), Compression::default());
+        let mut archive = tar::Builder::new(gzip);
+        for (name, body) in [("README", b"info".as_slice()), (path, b"binary".as_slice())] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o755);
+            header.set_size(body.len() as u64);
+            archive.append_data(&mut header, name, body).unwrap();
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+        extract_binary(&tar_path, path, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"binary");
+        assert!(!root.path().join("README").exists());
+        assert!(extract_binary(&tar_path, path, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"binary");
+        assert_eq!(
+            extract_binary(&tar_path, "missing", &root.path().join("other"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }

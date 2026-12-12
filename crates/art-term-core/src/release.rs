@@ -132,7 +132,7 @@ impl std::error::Error for ReleaseError {}
 
 impl From<reqwest::Error> for ReleaseError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Network(error.to_string())
+        Self::Network(error.without_url().to_string())
     }
 }
 
@@ -158,6 +158,8 @@ impl ReleaseClient {
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(60))
+            .no_proxy()
+            .https_only(true)
             .build()?;
         Ok(Self { http })
     }
@@ -170,14 +172,8 @@ impl ReleaseClient {
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
             .await?;
-        let status = response.status();
-        if status.as_u16() == 404 {
-            return Err(ReleaseError::NotFound);
-        }
-        if !status.is_success() {
-            return Err(ReleaseError::Api(status.as_u16()));
-        }
-        let body: GitHubReleaseResponse = response.json().await?;
+        let bytes = bounded_metadata(response).await?;
+        let body: GitHubReleaseResponse = serde_json::from_slice(&bytes)?;
         LatestRelease::from_github(body)
     }
 
@@ -254,44 +250,12 @@ impl ReleaseClient {
     }
 
     async fn metadata_bytes(&self, asset: &ReleaseAsset) -> Result<Vec<u8>, ReleaseError> {
-        let response = self.http.get(&asset.url).send().await?;
-        let status = response.status();
-        if status.as_u16() == 404 {
-            return Err(ReleaseError::NotFound);
-        }
-        if !status.is_success() {
-            return Err(ReleaseError::Api(status.as_u16()));
-        }
-        if let Some(length) = response.content_length() {
-            if length > MAX_METADATA_BYTES as u64 {
-                return Err(ReleaseError::TooLarge {
-                    limit: MAX_METADATA_BYTES as u64,
-                });
-            }
-        }
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if bytes.len() + chunk.len() > MAX_METADATA_BYTES {
-                return Err(ReleaseError::TooLarge {
-                    limit: MAX_METADATA_BYTES as u64,
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+        bounded_metadata(self.http.get(&asset.url).send().await?).await
     }
 
     async fn download_raw(&self, asset: &ReleaseAsset, dest: &Path) -> Result<(), ReleaseError> {
         let response = self.http.get(&asset.url).send().await?;
-        let status = response.status();
-        if status.as_u16() == 404 {
-            return Err(ReleaseError::NotFound);
-        }
-        if !status.is_success() {
-            return Err(ReleaseError::Api(status.as_u16()));
-        }
+        validate_response(&response, MAX_ASSET_BYTES)?;
         let mut file = tokio::fs::File::create(dest).await?;
         let mut stream = response.bytes_stream();
         let mut total = 0u64;
@@ -306,8 +270,42 @@ impl ReleaseClient {
             file.write_all(&chunk).await?;
         }
         file.flush().await?;
+        file.sync_all().await?;
         Ok(())
     }
+}
+
+fn validate_response(response: &reqwest::Response, limit: u64) -> Result<(), ReleaseError> {
+    let status = response.status();
+    if status.as_u16() == 404 {
+        return Err(ReleaseError::NotFound);
+    }
+    if !status.is_success() {
+        return Err(ReleaseError::Api(status.as_u16()));
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit)
+    {
+        return Err(ReleaseError::TooLarge { limit });
+    }
+    Ok(())
+}
+
+async fn bounded_metadata(response: reqwest::Response) -> Result<Vec<u8>, ReleaseError> {
+    validate_response(&response, MAX_METADATA_BYTES as u64)?;
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > MAX_METADATA_BYTES - bytes.len() {
+            return Err(ReleaseError::TooLarge {
+                limit: MAX_METADATA_BYTES as u64,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn staging_dir(dest: &Path) -> Result<tempfile::TempDir, ReleaseError> {
@@ -454,6 +452,110 @@ pub async fn sha256_file(path: &Path) -> Result<String, ReleaseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn fixture_reply(reply: String) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn production_release_client_refuses_plain_http() {
+        let (url, server) =
+            fixture_reply("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()).await;
+        let result = ReleaseClient::new().unwrap().http.get(url).send().await;
+        server.abort();
+        assert!(
+            result.is_err(),
+            "production update client accepted plain HTTP"
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_limits_apply_to_announced_and_streamed_lengths() {
+        let oversized = MAX_METADATA_BYTES + 1;
+        let body = "x".repeat(oversized);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for reply in [
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\n\r\n"),
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{oversized:x}\r\n{body}\r\n0\r\n\r\n"),
+        ] {
+            let (url, server) = fixture_reply(reply).await;
+            let response = client.get(url).send().await.unwrap();
+            assert!(matches!(
+                bounded_metadata(response).await,
+                Err(ReleaseError::TooLarge { limit }) if limit == MAX_METADATA_BYTES as u64
+            ));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn asset_failures_keep_existing_destination_and_remove_staging() {
+        let destination = tempfile::tempdir().unwrap();
+        let path = destination.path().join("download");
+        tokio::fs::write(&path, b"original").await.unwrap();
+        let client = ReleaseClient {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let checksum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for (reply, expected) in [
+            (
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                "status",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+                "truncated",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz",
+                "checksum",
+            ),
+        ] {
+            let (url, server) = fixture_reply(reply.into()).await;
+            let asset = ReleaseAsset {
+                name: "download".into(),
+                url,
+                size: 3,
+            };
+            let error = client
+                .download_verified_asset(&asset, &path, checksum)
+                .await
+                .unwrap_err();
+            match expected {
+                "status" => assert!(matches!(error, ReleaseError::Api(503))),
+                "truncated" => assert!(matches!(error, ReleaseError::Network(_))),
+                _ => assert!(matches!(error, ReleaseError::ChecksumMismatch { .. })),
+            }
+            server.await.unwrap();
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+        }
+        let (url, server) =
+            fixture_reply("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc".into()).await;
+        let asset = ReleaseAsset {
+            name: "download".into(),
+            url,
+            size: 3,
+        };
+        client
+            .download_verified_asset(&asset, &path, checksum)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"abc");
+        assert_eq!(std::fs::read_dir(destination.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn parses_stable_versions() {

@@ -3,6 +3,26 @@ use art_term_core::openab::session::SessionError;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 
 const INPUT_LIMIT: usize = 64 * 1024;
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+pub(crate) fn paste_has_unsafe_controls(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+}
+
+fn quote_on_paste(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\r' | b'\n')
+}
+
+pub(crate) fn paste_reservation(text: &str) -> Result<usize, SessionError> {
+    let quoted = text.bytes().filter(|byte| quote_on_paste(*byte)).count();
+    let overhead = quoted.max(PASTE_START.len() + PASTE_END.len());
+    text.len()
+        .checked_add(overhead)
+        .filter(|size| *size <= INPUT_LIMIT)
+        .ok_or(SessionError::Capacity)
+}
 const REPLY_LIMIT: usize = 8192;
 const OSC_LIMIT: usize = 16 * 1024;
 
@@ -337,23 +357,49 @@ impl Terminal {
     }
 
     pub(crate) fn paste(&self, text: String) -> Result<Vec<u8>, SessionError> {
-        if text.len() > INPUT_LIMIT - 12 {
-            return Err(SessionError::Capacity);
+        if paste_has_unsafe_controls(&text) {
+            return Err(SessionError::Protocol);
         }
-        Ok(if self.screen().bracketed_paste() {
-            let mut bytes = b"\x1b[200~".to_vec();
+        let mut bytes = Vec::with_capacity(paste_reservation(&text)?);
+        if self.screen().bracketed_paste() {
+            bytes.extend_from_slice(PASTE_START);
             bytes.extend_from_slice(text.as_bytes());
-            bytes.extend_from_slice(b"\x1b[201~");
-            bytes
+            bytes.extend_from_slice(PASTE_END);
         } else {
-            text.into_bytes()
-        })
+            for byte in text.bytes() {
+                if quote_on_paste(byte) {
+                    // Readline quoted-insert keeps pasted newlines in the edit buffer.
+                    bytes.push(0x16);
+                }
+                bytes.push(byte);
+            }
+        }
+        Ok(bytes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_rejects_controls_and_quotes_unframed_whitespace() {
+        let mut terminal = Terminal::new(TerminalSize::new(24, 80));
+        assert!(terminal.paste("text\x1btext".into()).is_err());
+        assert!(terminal.paste("text\u{009b}text".into()).is_err());
+        assert_eq!(
+            terminal.paste("字\r\n\tend".into()).unwrap(),
+            "字\x16\r\x16\n\x16\tend".as_bytes()
+        );
+        assert!(terminal.paste("\n".repeat(INPUT_LIMIT / 2 + 1)).is_err());
+
+        terminal.feed(b"\x1b[?2004h", false).unwrap();
+        assert!(terminal.paste("text\x1btext".into()).is_err());
+        assert_eq!(
+            terminal.paste("字\r\n\tend".into()).unwrap(),
+            "\x1b[200~字\r\n\tend\x1b[201~".as_bytes()
+        );
+    }
 
     fn wheel(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
         MouseEvent {

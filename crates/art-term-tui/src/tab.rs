@@ -1,6 +1,6 @@
 use crate::{
     backend::{BackendError, Connector, Registration},
-    terminal::{Terminal, WheelInput},
+    terminal::{paste_has_unsafe_controls, paste_reservation, Terminal, WheelInput},
 };
 use art_term_core::openab::{
     api::{AdminClient, ApiError},
@@ -124,10 +124,10 @@ impl TabClient {
         }
         let bytes = match &value {
             TabAction::Paste(text) => {
-                if text.len() > 65524 {
-                    return Err(SessionError::Capacity.into());
+                if paste_has_unsafe_controls(text) {
+                    return Err(BackendError::UnsafePaste);
                 }
-                text.len() + 12
+                paste_reservation(text)?
             }
             TabAction::Key(_) | TabAction::Wheel(_) => 32,
             _ => 0,

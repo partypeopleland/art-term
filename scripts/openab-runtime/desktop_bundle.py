@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import sys
 from urllib.parse import urlsplit
+from mcp_preview import preview_endpoints
 
 
 def configuration(b, path):
@@ -29,6 +30,10 @@ def configuration(b, path):
               not parsed.password and not parsed.fragment and not parsed.query and
               parsed.path == '/mcp' and len(url) <= 2048 and
               re.fullmatch(r'[A-Za-z0-9:/._\[\]-]+', url), 'Invalid desktop MCP URL')
+    try:
+        preview_endpoints(url)
+    except (ValueError, OSError):
+        raise b.Refusal('Desktop MCP requires HTTPS or an allowed local HTTP address') from None
     # Restrict to safe bearer characters and exclude expansion/newlines.
     b.require(re.fullmatch(r'[A-Za-z0-9._~+/-]{1,4096}=*', token) and len(token) <= 4096,
               'Invalid desktop MCP token encoding')
