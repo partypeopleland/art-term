@@ -26,6 +26,16 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 const QUEUE_BYTES: usize = 256 * 1024;
+const MAX_RECOVERY_ATTEMPTS: usize = 3;
+const RECOVERY_HEALTH_PERIOD: Duration = Duration::from_secs(30);
+
+fn recovery_budget(attempts: usize, connected: Duration, live_output_acked: bool) -> usize {
+    if live_output_acked && connected >= RECOVERY_HEALTH_PERIOD {
+        MAX_RECOVERY_ATTEMPTS
+    } else {
+        MAX_RECOVERY_ATTEMPTS.saturating_sub(attempts)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TabId(pub u64);
@@ -173,7 +183,8 @@ struct HistoryCompletion {
     purpose: HistoryPurpose,
 }
 type HistoryFuture = Pin<Box<dyn Future<Output = HistoryCompletion> + Send>>;
-type RecoveryFuture = Pin<Box<dyn Future<Output = Result<SessionHandle, SessionError>> + Send>>;
+type RecoveryFuture =
+    Pin<Box<dyn Future<Output = Result<(SessionHandle, usize), SessionError>> + Send>>;
 
 struct Tab {
     handle: Option<SessionHandle>,
@@ -194,8 +205,9 @@ struct Tab {
     actions: VecDeque<Action>,
     input_uncertain: bool,
     recovery_requested: bool,
-    recovery_failures: usize,
+    recovery_attempts: usize,
     last_connected: tokio::time::Instant,
+    live_output_acked: bool,
     cancellation: watch::Sender<bool>,
     history_initialized: bool,
     last_history: tokio::time::Instant,
@@ -267,8 +279,9 @@ pub(super) fn spawn(
         actions: VecDeque::new(),
         input_uncertain: false,
         recovery_requested: false,
-        recovery_failures: 0,
+        recovery_attempts: 0,
         last_connected: tokio::time::Instant::now(),
+        live_output_acked: false,
         cancellation: cancel.clone(),
         history_initialized: !managed,
         last_history: tokio::time::Instant::now(),
@@ -339,11 +352,13 @@ impl Tab {
             self.input_uncertain = true;
         }
         let mut replies = Vec::new();
+        let mut saw_live_output = false;
         for event in batch.events {
             match event {
                 OutputEvent::Bytes {
                     bytes, historical, ..
                 } => {
+                    saw_live_output |= !historical && !bytes.is_empty();
                     let reply = self.terminal.feed(&bytes, historical)?;
                     if replies.len() + reply.len() > 8192 {
                         return Err(SessionError::Capacity);
@@ -361,6 +376,7 @@ impl Tab {
         }
         if batch.batch_id != 0 {
             handle.ack(batch.batch_id, batch.local_generation)?;
+            self.live_output_acked |= saw_live_output;
         }
         if !replies.is_empty() {
             self.direct(&replies)?;
@@ -581,13 +597,15 @@ impl Tab {
         Ok(())
     }
     fn start_recovery(&mut self, cancel: watch::Receiver<bool>) -> Result<(), SessionError> {
-        if self.last_connected.elapsed() >= Duration::from_secs(10) {
-            self.recovery_failures = 0;
-        }
-        self.recovery_failures += 1;
-        if self.recovery_failures > 3 {
+        let remaining = recovery_budget(
+            self.recovery_attempts,
+            self.last_connected.elapsed(),
+            self.live_output_acked,
+        );
+        if remaining == 0 {
             return Err(SessionError::RetryExhausted);
         }
+        self.recovery_attempts = MAX_RECOVERY_ATTEMPTS - remaining;
         let mut old = self.handle.take().ok_or(SessionError::StateChanged)?;
         let cursor = old.rendered_cursor()?;
         let token = old.take_token().ok_or(SessionError::StateChanged)?;
@@ -613,13 +631,19 @@ impl Tab {
             {
                 return Err(SessionError::StateChanged);
             }
+            let mut attempts = 0;
             let recovered = Recovery::default()
                 .resume(cancel.clone(), || {
+                    let allowed = attempts < remaining;
+                    attempts += usize::from(allowed);
                     let retry = Secret::new(token.expose().to_owned())
                         .map_err(|e| SessionError::from(ApiError::from(e)));
                     let binding = binding.clone();
                     let connector = connector.clone();
                     async move {
+                        if !allowed {
+                            return Err(SessionError::RetryExhausted);
+                        }
                         connector
                             .attach_token(binding, retry?, cursor, generation)
                             .await
@@ -634,7 +658,7 @@ impl Tab {
                 recovered.shutdown().await;
                 return Err(SessionError::Cancelled);
             }
-            Ok(recovered)
+            Ok((recovered, attempts))
         }));
         Ok(())
     }
@@ -719,7 +743,7 @@ impl Tab {
                 result = async { self.pending_recovery.as_mut().unwrap().await }, if self.pending_recovery.is_some() => {
                     self.pending_recovery = None;
                     match result {
-                        Ok(handle) if !closing && !*cancel.borrow() => {
+                        Ok((handle, attempts)) if !closing && !*cancel.borrow() => {
                             let (rows, cols) = self.terminal.screen().size();
                             if let Err(error) = handle.resize(rows, cols) {
                                 handle.shutdown().await;
@@ -727,12 +751,14 @@ impl Tab {
                                 closing = true;
                             } else {
                                 self.handle = Some(handle);
+                                self.recovery_attempts += attempts;
                                 self.last_connected = tokio::time::Instant::now();
+                                self.live_output_acked = false;
                                 self.history_initialized = history::key_from_name(&self.binding.name).is_none();
                                 self.status = if self.input_uncertain { TabStatus::InputUncertain } else { TabStatus::Live };
                             }
                         }
-                        Ok(handle) => { handle.shutdown().await; closing = true; }
+                        Ok((handle, _)) => { handle.shutdown().await; closing = true; }
                         Err(error) => { self.status = TabStatus::Ended(error.to_string()); closing = true; }
                     }
                     self.publish(&views);
@@ -769,7 +795,7 @@ impl Tab {
             }
         }
         if let Some(pending) = self.pending_recovery.take() {
-            if let Ok(handle) = pending.await {
+            if let Ok((handle, _)) = pending.await {
                 handle.shutdown().await;
             }
         }
@@ -789,6 +815,14 @@ impl Tab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_recovery_consumes_one_budget_until_live_output_is_acked() {
+        assert_eq!(recovery_budget(2, Duration::from_secs(20), true), 1);
+        assert_eq!(recovery_budget(3, Duration::from_secs(50), false), 0);
+        assert_eq!(recovery_budget(3, Duration::from_secs(29), true), 0);
+        assert_eq!(recovery_budget(3, Duration::from_secs(30), true), 3);
+    }
     use crossterm::event::{KeyCode, KeyModifiers};
 
     fn client() -> (TabClient, mpsc::Receiver<Action>, watch::Receiver<bool>) {

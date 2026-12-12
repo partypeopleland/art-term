@@ -6,7 +6,7 @@ import type { HostTerminalViewport } from './native'
 import { Terminal, type IBufferCell, type ITheme } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { attachMobileScroll } from '../../mobile/scroll'
+import { attachMobileScroll } from './scroll'
 import { attachTerminalLinks, openPreviewWebUrl, type LinkOpener } from './links'
 import { clampTerminalFontSize } from './font-size'
 

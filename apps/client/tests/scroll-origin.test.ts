@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Terminal } from '@xterm/xterm'
-import { attachMobileScroll } from '../src/mobile/scroll'
+import { attachMobileScroll } from '../src/shared/terminal/scroll'
 
 const cleanup: (() => void)[] = []
 afterEach(() => { cleanup.splice(0).forEach(fn => fn()); vi.unstubAllGlobals(); document.body.replaceChildren() })

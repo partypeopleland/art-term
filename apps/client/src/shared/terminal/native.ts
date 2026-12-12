@@ -1,4 +1,4 @@
-import type { InjectionKey } from 'vue'
+import type { Component, InjectionKey } from 'vue'
 import type { NativeTerminalLine } from './native-buffer'
 export interface NativeHistorySnapshot {
   foreground?: number
@@ -34,6 +34,7 @@ export interface NativeHistoryReader {
   close(readerId: string): Promise<void>
 }
 export const NativeHistoryKey: InjectionKey<() => NativeHistoryReader> = Symbol('NativeTerminalReader')
+export const NativeReaderViewKey: InjectionKey<Component> = Symbol('NativeReaderView')
 export interface NativeSwipeEvent { phase: 'start' | 'move' | 'end' | 'cancel'; dx: number; elapsed?: number }
 export const NativeSwipeKey: InjectionKey<(event: NativeSwipeEvent) => void> = Symbol('NativeWorkspaceSwipe')
 export type NativeKeyboardListener = (receive: (visible: boolean) => void) => Promise<() => Promise<void>>

@@ -132,6 +132,9 @@ impl RuntimeSessions {
             .lock()
             .map_err(|_| SessionError::Internal)?
             .clone();
+        if art_term_core::openab::is_auxiliary_shell_name(&binding.name) {
+            return Err(SessionError::StateChanged.into());
+        }
         let snapshot = hosts
             .store()
             .map_err(SessionError::from)?

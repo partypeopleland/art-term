@@ -50,7 +50,7 @@ export function createPreviewController(
     if (!transport.instanceSelect || isHidden() || isDisposed() || tab.closed || tab.status !== 'live' || !tab.sessionId) return
     const sid = tab.sessionId, operation = instanceOperation(tab)
     tab.desktopBusy = true; tab.desktopError = ''; tab.desktopEnabled = false
-    tab.instanceDesktop = null; tab.instanceToolReady = false
+    tab.instanceToolReady = false
     try {
       const result = await transport.instanceSelect(sid, desktop.id, desktop.revision)
       if (isDisposed() || isHidden() || tab.closed || tab.sessionId !== sid || instanceOperations.get(tab.key) !== operation) return
@@ -67,9 +67,12 @@ export function createPreviewController(
   }
   async function clearInstance(tab: TabState): Promise<void> {
     const sid = tab.sessionId, operation = instanceOperation(tab)
-    tab.instanceDesktop = null; tab.instanceToolReady = false; tab.desktopEnabled = false
+    tab.instanceToolReady = false; tab.desktopEnabled = false
     tab.desktopMsg = ''; tab.desktopError = ''; tab.desktopBusy = true
-    try { if (sid) await transport.instanceClear?.(sid) }
+    try {
+      if (sid) await transport.instanceClear?.(sid)
+      if (!tab.closed && tab.sessionId === sid && instanceOperations.get(tab.key) === operation) tab.instanceDesktop = null
+    }
     catch { if (!tab.closed && tab.sessionId === sid && instanceOperations.get(tab.key) === operation) tab.desktopError = '預覽已停止；遠端工具取消尚未確認，請重試或結束 CLI' }
     finally { if (instanceOperations.get(tab.key) === operation) tab.desktopBusy = false }
   }

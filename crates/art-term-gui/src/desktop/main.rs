@@ -447,6 +447,7 @@ fn main() {
             gui_runtime_delete_host,
             gui_runtime_test_host,
             gui_runtime_sessions,
+            crate::runtime_sessions::gui_runtime_cleanup_auxiliary_shell,
             gui_runtime_create_session,
             gui_runtime_create_history_session,
             gui_runtime_delete_session,

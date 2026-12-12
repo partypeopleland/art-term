@@ -67,6 +67,7 @@ export function createTauriTransport(): Transport {
     runtimeSessions: (id, expectedRevision) => call<HostDto>('gui_runtime_sessions', { id, expectedRevision }),
     runtimeCreateHistorySession: (id, expectedRevision) => call('gui_runtime_create_history_session', { id, expectedRevision }),
     runtimeDeleteSession: (targetId, sessionId) => call<void>('gui_runtime_delete_session', { targetId, sessionId }),
+    runtimeCleanupAuxiliaryShell: (targetId) => call<void>('gui_runtime_cleanup_auxiliary_shell', { targetId }),
     runtimeHistory: (sessionId, request) => call('gui_runtime_history', { sessionId, request }),
     runtimeCreateSession: (id, expectedRevision, name) => call<TargetDto>('gui_runtime_create_session', { id, expectedRevision, name }),
     runtimeHosts: () => call<RuntimeHostDto[]>('gui_runtime_hosts'),

@@ -4,8 +4,9 @@
 // shared runtime Host settings. Tabs/poll/preview rules live in the
 // shared createAppController.
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { NativeHistoryKey, NativeKeyboardKey, NativeSwipeKey, type NativeHistoryReader } from '../shared/terminal/native'
+import { NativeHistoryKey, NativeKeyboardKey, NativeReaderViewKey, NativeSwipeKey, type NativeHistoryReader } from '../shared/terminal/native'
 import { createNativeHistoryReader, listenKeyboardVisibility } from './history'
+import NativeTerminalReader from './NativeTerminalReader.vue'
 import { createMobileInput, type SpecialKey } from './input'
 import { encodeTerminalPaste } from '../shared/terminal/paste'
 import {
@@ -58,6 +59,7 @@ const voice = createVoiceController(props.voicePlugin ?? createTauriVoicePlugin(
 const input = createMobileInput(showUnsafePasteNotice)
 if (props.nativeHistoryFactory !== null) {
   provide(NativeHistoryKey, props.nativeHistoryFactory ?? createNativeHistoryReader)
+  provide(NativeReaderViewKey, NativeTerminalReader)
 }
 defineExpose({ controller })
 

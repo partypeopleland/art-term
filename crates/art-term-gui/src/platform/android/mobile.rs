@@ -303,6 +303,7 @@ pub fn run() {
             crate::runtime_hosts::gui_runtime_delete_host,
             crate::runtime_hosts::gui_runtime_test_host,
             crate::runtime_sessions::gui_runtime_sessions,
+            crate::runtime_sessions::gui_runtime_cleanup_auxiliary_shell,
             crate::runtime_sessions::gui_runtime_create_session,
             crate::runtime_sessions::gui_runtime_create_history_session,
             crate::runtime_sessions::gui_runtime_history,

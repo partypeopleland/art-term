@@ -1,0 +1,39 @@
+name: Dependency audit
+
+on:
+  pull_request:
+    paths:
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - apps/client/package.json
+      - apps/client/package-lock.json
+      - .github/workflows/dependency-audit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  locked-dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Audit frontend lockfile
+        run: npm --prefix apps/client audit --package-lock-only --json > npm-audit.json
+      - name: Install pinned Rust audit tool
+        if: success() || failure()
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit Rust lockfile
+        if: success() || failure()
+        run: cargo audit --json > cargo-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-audit
+          path: |
+            npm-audit.json
+            cargo-audit.json
+          retention-days: 7

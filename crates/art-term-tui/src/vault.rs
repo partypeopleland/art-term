@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -190,6 +190,11 @@ fn private_file(path: &Path, create: bool) -> Result<File, ApiError> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| ApiError::Storage)?;
+    verify_private_file(&file)?;
+    Ok(file)
+}
+
+fn verify_private_file(file: &File) -> Result<(), ApiError> {
     let metadata = file.metadata().map_err(|_| ApiError::Storage)?;
     if !metadata.is_file()
         || !owned(&metadata)
@@ -198,7 +203,7 @@ fn private_file(path: &Path, create: bool) -> Result<File, ApiError> {
     {
         return Err(ApiError::Storage);
     }
-    Ok(file)
+    Ok(())
 }
 
 fn inspect_optional_file(path: &Path, limit: u64) -> Result<bool, ApiError> {
@@ -235,6 +240,10 @@ fn install_metadata(path: &Path, bytes: &[u8]) -> Result<(), ApiError> {
     let parent = path.parent().ok_or(ApiError::Storage)?;
     writable_parent(path)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|_| ApiError::Storage)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| ApiError::Storage)?;
+    verify_private_file(temp.as_file())?;
     temp.write_all(bytes).map_err(|_| ApiError::Storage)?;
     temp.as_file().sync_all().map_err(|_| ApiError::Storage)?;
     temp.persist_noclobber(path)
