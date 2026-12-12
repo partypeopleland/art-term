@@ -391,12 +391,12 @@ def main():
             app.wait(lambda: narrow_file.exists(), "narrow export file written")
             assert narrow_file.stat().st_mode & 0o777 == 0o600
             app.wait_text(MODAL)  # settings origin restored after export
-            app.send(b"\x1b[B")  # Back row
-            app.settle(0.03)
-            app.send(b"\r")
+            settings_key_row(app, 9)  # Back follows Software update.
             app.wait(lambda: MODAL not in app.text(), "Back row closed settings")
             app.resize(36, 120)
-            app.wait_text("[Connections]")
+            app.wait(lambda: app.locations("[Desktop]", (100, 0, 120, 1)),
+                     "full-width toolbar after resize")
+            assert "Software update" not in app.text(), "Back opened the update dialog"
             app.quit()
             passed("T-UX", "20x8 keeps settings, Import/Export forms and Back reachable by keyboard")
 
