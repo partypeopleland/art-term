@@ -168,6 +168,8 @@ export function createAppController(
     if (existing) {
       setActive(existing.key)
       if (existing.status === 'exited' || existing.status === 'error') {
+        if (target.phase === 'attached' && !confirmTakeover()) return
+        existing.allowTakeover = target.phase === 'attached'
         reopenTab(existing, withDesktop)
       } else if (withDesktop && !existing.desktopEnabled) {
         void setDesktop(existing, true)
@@ -179,6 +181,8 @@ export function createAppController(
       uiNotice.value = `已達 ${MAX_TABS} 連線上限（含分割窗格）`
       return
     }
+    const attached = target.phase === 'attached'
+    if (attached && !confirmTakeover()) return
     uiNotice.value = ''
     const tab = reactive<TabState>(newTabState({
       key: `${host.dto.id}::${target.id}`,
@@ -190,9 +194,14 @@ export function createAppController(
       paneOf: null,
       wantDesktop: withDesktop
     }))
+    tab.allowTakeover = attached
     tabs.push(tab)
     activeKey.value = tab.key
     // Session opens in attachTerminal once the pane mounted and fit().
+  }
+
+  function confirmTakeover(): boolean {
+    return window.confirm('此 Shell 已連接到另一個工作階段。要接管連線嗎？')
   }
 
   function attachTerminal(tab: TabState, handle: TerminalHandle): void {
@@ -422,9 +431,13 @@ export function createAppController(
     tab.errorMsg = ''
     const { rows, cols } = tab.term
     tab.lastSize = { rows, cols }
+    const allowTakeover = tab.allowTakeover
+    tab.allowTakeover = false
     let session
     try {
-      session = await transport.open(tab.targetId, rows, cols)
+      session = await (allowTakeover
+        ? transport.open(tab.targetId, rows, cols, true)
+        : transport.open(tab.targetId, rows, cols))
     } catch (e) {
       if (!tab.closed && tab.connectionGen === generation) {
         const conn = asConnectionError(e)

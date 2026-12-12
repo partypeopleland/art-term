@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ConnectionError } from '../src/shared/transport/types'
 import { createAppController } from '../src/shared/state/controller'
 import { FakeTerm, FakeTransport, deferred, makeHost, makeTarget } from './fake'
@@ -11,6 +11,27 @@ const host = makeHost('test-host', [makeTarget('test-target', 'test-host', 'host
 const group = { dto: host, expanded: true }
 
 describe('mobile lifecycle in shared controller', () => {
+  it('grants native takeover only after the user confirms the attached Shell', async () => {
+    const transport = new FakeTransport()
+    const open = vi.spyOn(transport, 'open')
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    const controller = createAppController(transport)
+    const attached = { ...host.targets[0], phase: 'attached' }
+    try {
+      controller.openTarget(group, attached, false)
+      expect(controller.tabs).toHaveLength(0)
+      expect(open).not.toHaveBeenCalled()
+      controller.openTarget(group, attached, false)
+      controller.attachTerminal(controller.tabs[0], new FakeTerm())
+      await flush()
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(open.mock.calls[0]).toEqual([attached.id, expect.any(Number), expect.any(Number), true])
+    } finally {
+      controller.dispose()
+      confirm.mockRestore()
+    }
+  })
+
   it('uses the gateway fallback when a structured connection failure has no message', async () => {
     const transport = new FakeTransport()
     transport.openError = new ConnectionError('gatewayUnavailable', '')

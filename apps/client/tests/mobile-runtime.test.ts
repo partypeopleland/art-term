@@ -42,6 +42,7 @@ async function button(wrapper: ReturnType<typeof mount>, label: string) {
 }
 beforeEach(() => {
   visibility(false)
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
 })
 afterEach(() => { for (const wrapper of wrappers.splice(0)) wrapper.unmount(); visibility(false); vi.restoreAllMocks() })

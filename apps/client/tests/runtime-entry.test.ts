@@ -160,6 +160,7 @@ function statusDot(wrapper: ReturnType<typeof mount>, id = profile.id) {
 }
 
 beforeEach(() => {
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
   document.body.innerHTML = ''
   setVisibility(false)
 })

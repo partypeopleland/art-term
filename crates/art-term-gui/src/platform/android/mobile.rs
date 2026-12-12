@@ -85,6 +85,7 @@ async fn mobile_open(
     target_id: String,
     rows: u16,
     cols: u16,
+    allow_takeover: Option<bool>,
     hosts: State<'_, Arc<RuntimeHosts>>,
     sessions: State<'_, Arc<RuntimeSessions>>,
 ) -> Result<SessionDto, MobileSessionError> {
@@ -92,7 +93,13 @@ async fn mobile_open(
         return Err(stale_id());
     }
     sessions
-        .open(&hosts, &target_id, rows, cols)
+        .open(
+            &hosts,
+            &target_id,
+            rows,
+            cols,
+            allow_takeover.unwrap_or(false),
+        )
         .await
         .map_err(Into::into)
 }

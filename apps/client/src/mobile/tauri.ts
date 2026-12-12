@@ -71,8 +71,8 @@ export function createMobileTauriTransport(): Transport {
     runtimeDeleteHost: (id, expectedRevision) => call<void>('gui_runtime_delete_host', { id, expectedRevision }),
     runtimeTestHost: (id, expectedRevision) => call<RuntimeHostTestDto>('gui_runtime_test_host', { id, expectedRevision }),
     // --- shared Transport contract over backend-issued target ids ---
-    open: (targetId, rows, cols) =>
-      call<SessionDto>('mobile_open', { targetId, rows, cols }),
+    open: (targetId, rows, cols, allowTakeover) =>
+      call<SessionDto>('mobile_open', { targetId, rows, cols, allowTakeover }),
     poll: (sessionId) => call<OutputDto>('mobile_poll', { sessionId }),
     write: (sessionId, bytes, terminalReply) => call<void>('mobile_write', { sessionId, bytes, ...(terminalReply ? { terminalReply: true } : {}) }),
     resize: (sessionId, rows, cols) =>

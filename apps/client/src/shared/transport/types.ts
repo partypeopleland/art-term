@@ -200,7 +200,7 @@ export interface Transport {
   runtimeDeleteHost(id: string, expectedRevision: number): Promise<void>
   runtimeReorderConnections?(kind: 'host' | 'agent' | 'screen', expectedIds: string[], orderedIds: string[]): Promise<void>
   runtimeTestHost(id: string, expectedRevision: number): Promise<RuntimeHostTestDto>
-  open(targetId: string, rows: number, cols: number): Promise<SessionDto>
+  open(targetId: string, rows: number, cols: number, allowTakeover?: boolean): Promise<SessionDto>
   /** Pull max bounded output; raw bytes. */
   poll(sessionId: string): Promise<OutputDto>
   write(sessionId: string, bytes: number[], terminalReply?: boolean): Promise<void>

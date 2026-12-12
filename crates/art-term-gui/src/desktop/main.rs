@@ -75,6 +75,7 @@ async fn gui_open(
     target_id: String,
     rows: u16,
     cols: u16,
+    allow_takeover: Option<bool>,
 ) -> Reply<SessionDto> {
     // Only runtime-issued targets exist; any other opaque id is stale
     // input and fails closed without reaching a backend.
@@ -84,7 +85,13 @@ async fn gui_open(
         ));
     }
     runtime
-        .open(&hosts, &target_id, rows, cols)
+        .open(
+            &hosts,
+            &target_id,
+            rows,
+            cols,
+            allow_takeover.unwrap_or(false),
+        )
         .await
         .map_err(Into::into)
 }

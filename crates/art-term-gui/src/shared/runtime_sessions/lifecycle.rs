@@ -118,6 +118,7 @@ impl RuntimeSessions {
         target_id: &str,
         rows: u16,
         cols: u16,
+        allow_takeover: bool,
     ) -> Reply<SessionDto> {
         let target = self
             .targets
@@ -158,12 +159,31 @@ impl RuntimeSessions {
             // Explicit user re-selection is the only path that mints a new
             // token — the official renew (no expected_* conditions) bumps
             // the remote generation and evicts any older attach.
-            None => hosts
-                .admin()
-                .map_err(SessionError::from)?
-                .renew(&snapshot, &binding.name)
-                .await
-                .map_err(SessionError::from)?,
+            None => {
+                let admin = hosts.admin().map_err(SessionError::from)?;
+                let listed = admin.list(&snapshot).await.map_err(SessionError::from)?;
+                binding.verify_list(&listed).map_err(SessionError::from)?;
+                let shell = listed
+                    .sessions
+                    .iter()
+                    .find(|shell| shell.name == binding.name)
+                    .ok_or(SessionError::StateChanged)?;
+                if shell.attached && !allow_takeover {
+                    return Err(SessionError::StateChanged.into());
+                }
+                if !hosts
+                    .store()
+                    .map_err(SessionError::from)?
+                    .is_current(&binding.profile)
+                    .map_err(SessionError::from)?
+                {
+                    return Err(SessionError::StateChanged.into());
+                }
+                admin
+                    .renew(&snapshot, &binding.name)
+                    .await
+                    .map_err(SessionError::from)?
+            }
         };
         binding
             .verify_grant(&grant, false)

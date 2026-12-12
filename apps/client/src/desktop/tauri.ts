@@ -74,7 +74,7 @@ export function createTauriTransport(): Transport {
     runtimeSaveHost: (input) => call<RuntimeHostDto>('gui_runtime_save_host', { input }),
     runtimeDeleteHost: (id, expectedRevision) => call<void>('gui_runtime_delete_host', { id, expectedRevision }),
     runtimeTestHost: (id, expectedRevision) => call<RuntimeHostTestDto>('gui_runtime_test_host', { id, expectedRevision }),
-    open: (targetId, rows, cols) => call<SessionDto>('gui_open', { targetId, rows, cols }),
+    open: (targetId, rows, cols, allowTakeover) => call<SessionDto>('gui_open', { targetId, rows, cols, allowTakeover }),
     poll: (sessionId) => call<OutputDto>('gui_poll', { sessionId }),
     write: (sessionId, bytes, terminalReply) => call<void>('gui_write', { sessionId, bytes, ...(terminalReply ? { terminalReply: true } : {}) }),
     resize: (sessionId, rows, cols) => call<void>('gui_resize', { sessionId, rows, cols }),
