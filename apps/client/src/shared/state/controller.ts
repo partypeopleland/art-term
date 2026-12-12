@@ -67,7 +67,15 @@ export function createAppController(
       instanceDesktopsError.value = ''
       for (const tab of tabs) {
         const selected = tab.instanceDesktop
-        if (selected && !list.some(item => item.id === selected.id && item.revision === selected.revision)) void clearInstance(tab)
+        if (selected && !list.some(item => item.id === selected.id && item.revision === selected.revision)) {
+          invalidateCapture(tab)
+          tab.desktopEnabled = false
+          tab.instanceToolReady = false
+          tab.shot = null
+          tab.shotError = ''
+          tab.desktopMsg = ''
+          tab.desktopError = 'Screen 設定已變更。遠端工具仍可能沿用舊授權，請取消工具或重新選擇 Screen。'
+        }
       }
     } catch {
       if (disposed || generation !== instanceCatalogGen) return
