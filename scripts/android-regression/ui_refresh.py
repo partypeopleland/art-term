@@ -149,7 +149,8 @@ class Refresh:
         async def output():
             await self.fixture.output(self.fixture.sessions[self.work], ''.join(f'UI refresh history row {index:03d}\r\n' for index in range(140)).encode())
         self.fixture.call(output())
-        wait(lambda: a.evaluate('window.__scrollTest.records.length >= 100'), 30)
+        self.wait_stage = 'native reader receives latest fixture row'
+        wait(lambda: a.evaluate('window.__scrollTest.records.some(row => row.text === "UI refresh history row 139")'), 30)
         baseline = a.evaluate('window.__uiRefresh.events.length')
         bounds = self.device.webview_bounds()
         rect = a.evaluate('(()=>{const r=document.querySelector(".t-area").getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,vw:innerWidth}})()')
@@ -158,6 +159,7 @@ class Refresh:
         top = bounds[1]+round((rect['y']+rect['h']*.25)*scale)
         bottom = bounds[1]+round((rect['y']+rect['h']*.75)*scale)
         self.device.call('shell', 'input', 'swipe', x, top, x, bottom, 450)
+        self.wait_stage = 'native drag emits viewport event'
         wait(lambda: a.evaluate(f'window.__uiRefresh.events.slice({baseline}).some(e=>e.kind==="viewport")'), 20)
         events = a.evaluate(f'window.__uiRefresh.events.slice({baseline})')
         require(any(event.get('kind') == 'reading' for event in events), 'vertical drag did not enter native reading')
