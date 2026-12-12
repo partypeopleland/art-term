@@ -284,6 +284,16 @@ def preview(app, fixture, config, screens):
     image_fits = app.driver.execute_script("const p=document.querySelector('.desktop-preview').getBoundingClientRect(),i=document.querySelector('img.shot').getBoundingClientRect();return i.top>=p.top && i.bottom<=p.bottom && i.left>=p.left && i.right<=p.right;")
     require(image_fits, 'desktop image is clipped outside its sidebar preview')
     app.driver.save_screenshot(str(app.run / 'workspace-screen.png'))
+    def screenshot_calls():
+        return sum(event['method'] == 'tools/call' for event in screens[0].events)
+
+    count = screenshot_calls()
+    app.wait(lambda: screenshot_calls() > count, 40)
+    first_tick = time.monotonic()
+    count = screenshot_calls()
+    app.wait(lambda: screenshot_calls() > count and app.rendered(), 40)
+    elapsed = time.monotonic() - first_tick
+    require(27 <= elapsed <= 35, 'automatic screenshot interval differs from 30 seconds')
     before = app.shots()
     before_creates = sum(e['method'] == 'POST' and e.get('action') is None for e in fixture.snapshot()['events'])
     app.click('⟳ 更新', '.preview button')
@@ -323,7 +333,7 @@ def preview(app, fixture, config, screens):
             'tabImageIsolation': True, 'workShellIsolated': True, 'readyConfigureClear': True,
             'noAiAdapterClaim': True, 'ownedConfigureShellsDeleted': len(owned_deleted), 'noRuntimeScreenshotShell': True, 'exit4004ClosesOnlyMatchingTab': True,
             'historyPanel': 'NOT_RUN: real Host tmux paging/ACK/keep/close requires manual handoff',
-            'automatic30SecondCapture': 'NOT_RUN: run manual timed observation on Windows'}
+            'automatic30SecondCapture': True}
 
 
 def import_file(app, exported, password):
@@ -445,7 +455,7 @@ def main():
     args = parser.parse_args()
     run = safe_output(args.output_root) / ('run-' + uuid.uuid4().hex)
     run.mkdir()
-    result = {'passed': False, 'actualWindowsExe': False, 'mockedIpcReplies': False, 'mockedUpstream': True, 'realAiCli': False, 'manualNotRun': ['real Host history paging/ACK/keep/close', '30-second timed auto capture', 'real upstream AI adapter/tools/broker'], 'scenarios': {}, 'cleanup': {}}
+    result = {'passed': False, 'actualWindowsExe': False, 'mockedIpcReplies': False, 'mockedUpstream': True, 'realAiCli': False, 'manualNotRun': ['real Host history paging/ACK/keep/close', 'real upstream AI adapter/tools/broker'], 'scenarios': {}, 'cleanup': {}}
     fixture = app = None
     screens = []
     stage = 'preflight'
