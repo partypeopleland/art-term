@@ -362,7 +362,20 @@ fn main() {
         }
     };
     let shutting_down = Arc::new(AtomicBool::new(false));
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry, ()>::new("windows-navigation")
+            .on_navigation(|_, url| {
+                url.scheme() == "http"
+                    && url.host_str() == Some("tauri.localhost")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .build(),
+    );
+    let app = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())

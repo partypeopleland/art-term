@@ -473,6 +473,13 @@ def main():
         fixture = Fixture(run)
         screens = [McpFixture('A'), McpFixture('B', sse=True)]
         app = App(exe, driver, run, fixture)
+        app.launch(run / 'navigation-probe.toml')
+        original = app.driver.current_url
+        require(original.startswith('http://tauri.localhost/'), 'Windows app origin is unexpected')
+        app.driver.execute_script("window.location.assign('about:blank')")
+        time.sleep(0.5)
+        require(app.driver.current_url == original, 'top-level navigation left the application origin')
+        app.close()
         config, destination = run / 'connections.toml', run / 'imported.toml'
         for name, function in [('crud', lambda: crud(app, fixture, config)),
                                ('terminal', lambda: terminal(app, fixture)),
