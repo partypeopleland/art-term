@@ -40,6 +40,22 @@ it('rejects arbitrary OSC8 schemes/control/oversized URLs at the actual callback
  for(const url of ['file:///secret','javascript:alert(1)','data:text/plain,x','https://host/\nattack','https://host/'+ 'x'.repeat(8192), 'https://host/'+'界'.repeat(3000)]) s.term.options.linkHandler!.activate(event,url,{start:{x:1,y:1},end:{x:2,y:1}})
  expect(s.open).not.toHaveBeenCalled()
 })
+it('shows the real OSC8 destination before opening it from the terminal surface', async () => {
+ const s = await setup('Documentation')
+ const handler = s.term.options.linkHandler!
+ const url = 'https://example.com/docs'
+ const cells = { start: { x: 1, y: 1 }, end: { x: 12, y: 1 } }
+ const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+ cleanups.push(() => confirm.mockRestore())
+ handler.hover!(new MouseEvent('mousemove'), url, cells)
+ s.mouse('mousedown', 30)
+ s.mouse('mouseup', 30)
+ expect(confirm).toHaveBeenCalledWith(expect.stringContaining(url))
+ expect(s.open).not.toHaveBeenCalled()
+ handler.activate(new MouseEvent('click', { cancelable: true }), url, cells)
+ expect(s.open).toHaveBeenCalledExactlyOnceWith(url)
+ expect(s.input).not.toHaveBeenCalled()
+})
 it('shows a failure only when browser opening fails',async()=>{
  const s=await setup('http://example.com/');s.open.mockRejectedValueOnce(new Error('no browser'))
  s.mouse('mousedown',20);s.mouse('mouseup',20)
