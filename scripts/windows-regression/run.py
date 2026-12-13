@@ -291,9 +291,11 @@ def preview(app, fixture, config, screens):
     app.wait(lambda: screenshot_calls() > count, 40)
     first_tick = time.monotonic()
     count = screenshot_calls()
-    app.wait(lambda: screenshot_calls() > count and app.rendered(), 40)
+    rendered_before_tick = app.shots()
+    app.wait(lambda: screenshot_calls() > count, 40)
     elapsed = time.monotonic() - first_tick
     require(27 <= elapsed <= 35, 'automatic screenshot interval differs from 30 seconds')
+    app.wait(lambda: app.shots() > rendered_before_tick and app.rendered(), 25)
     before = app.shots()
     before_creates = sum(e['method'] == 'POST' and e.get('action') is None for e in fixture.snapshot()['events'])
     app.click('⟳ 更新', '.preview button')
@@ -473,6 +475,13 @@ def main():
         fixture = Fixture(run)
         screens = [McpFixture('A'), McpFixture('B', sse=True)]
         app = App(exe, driver, run, fixture)
+        app.launch(run / 'navigation-probe.toml')
+        original = app.driver.current_url
+        require(original.startswith('http://tauri.localhost/'), 'Windows app origin is unexpected')
+        app.driver.execute_script("window.location.assign('about:blank')")
+        time.sleep(0.5)
+        require(app.driver.current_url == original, 'top-level navigation left the application origin')
+        app.close()
         config, destination = run / 'connections.toml', run / 'imported.toml'
         for name, function in [('crud', lambda: crud(app, fixture, config)),
                                ('terminal', lambda: terminal(app, fixture)),

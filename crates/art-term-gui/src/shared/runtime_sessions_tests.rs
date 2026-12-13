@@ -26,7 +26,7 @@ fn binding() -> SessionBinding {
     }
 }
 #[test]
-fn preview_ownership_is_revision_scoped_and_capacity_refuses_untracked_create() {
+fn preview_ownership_survives_same_origin_edits_but_is_origin_scoped_and_bounded() {
     let shells = Arc::new(Mutex::new(HashMap::new()));
     let profile = binding().profile;
     let registry = OwnedShells {
@@ -36,6 +36,8 @@ fn preview_ownership_is_revision_scoped_and_capacity_refuses_untracked_create() 
     registry.mark("mcshot-owned").unwrap();
     let mut changed = profile.clone();
     changed.revision += 1;
+    assert_eq!(ownership_key(&profile), ownership_key(&changed));
+    changed.base_url = "https://another.example.invalid".into();
     assert_ne!(ownership_key(&profile), ownership_key(&changed));
     assert!(!shells
         .lock()

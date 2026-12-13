@@ -271,15 +271,18 @@ describe('mobile App runtime connection list (no Tauri)', () => {
     await tapTarget(m, 'nuc')
     await flush()
 
-    expect(m.controller.tabs).toHaveLength(2)
-    expect(t.openCalls.map((c) => c.targetId)).toEqual(['opq-a1', 'opq-c1'])
+    await vi.waitFor(() => {
+      expect(m.controller.tabs.map(tab => tab.status)).toEqual(['live', 'live'])
+      expect(t.openCalls.map((c) => c.targetId)).toEqual(['opq-a1', 'opq-c1'])
+    })
 
     // The hidden first tab still drains its own session bytes.
     t.feed('m1', { bytes: [65], exitCode: null })
     t.feed('m2', { bytes: [66], exitCode: null })
-    await flush()
-    expect(m.terms[0].text()).toBe('A')
-    expect(m.terms[1].text()).toBe('B')
+    await vi.waitFor(() => {
+      expect(m.terms[0].text()).toBe('A')
+      expect(m.terms[1].text()).toBe('B')
+    })
     m.wrapper.unmount()
   })
 

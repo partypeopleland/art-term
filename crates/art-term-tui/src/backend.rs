@@ -464,9 +464,17 @@ impl Backend {
             if !item.alive || owned.contains(&(host.id.clone(), item.name.clone())) {
                 continue;
             }
+            let auxiliary = art_term_core::openab::is_auxiliary_shell_name(&item.name);
+            if auxiliary && item.attached {
+                continue;
+            }
             let binding = SessionBinding::from_list(snapshot.profile.clone(), &list, &item.name)?;
             shells.push(ShellView {
-                label: item.name.clone(),
+                label: if auxiliary {
+                    format!("輔助 Shell {}", item.name)
+                } else {
+                    item.name.clone()
+                },
                 attached: item.attached,
                 selection: ShellSelection {
                     binding,
@@ -503,7 +511,9 @@ impl Backend {
                 selection,
                 confirmed,
             } => {
-                if !confirmed {
+                if !confirmed
+                    || art_term_core::openab::is_auxiliary_shell_name(&selection.binding.name)
+                {
                     return Err(ApiError::StateChanged.into());
                 }
                 let snapshot = self.snapshot(&HostSelection::from(&selection.binding.profile))?;
@@ -576,6 +586,14 @@ impl Backend {
         let snapshot = self.snapshot(&HostSelection::from(&shell.binding.profile))?;
         let list = self.inner.api.list(&snapshot).await?;
         shell.binding.verify_list(&list)?;
+        if art_term_core::openab::is_auxiliary_shell_name(&shell.binding.name)
+            && !list
+                .sessions
+                .iter()
+                .any(|item| item.name == shell.binding.name && !item.attached)
+        {
+            return Err(ApiError::StateChanged.into());
+        }
         self.current(&snapshot.profile)?;
         self.inner
             .api

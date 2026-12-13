@@ -64,6 +64,7 @@ export function createMobileTauriTransport(): Transport {
     runtimeSessions: (id, expectedRevision) => call<HostDto>('gui_runtime_sessions', { id, expectedRevision }),
     runtimeCreateHistorySession: (id, expectedRevision) => call('gui_runtime_create_history_session', { id, expectedRevision }),
     runtimeHistory: (sessionId, request) => call('gui_runtime_history', { sessionId, request }),
+    runtimeCleanupAuxiliaryShell: (targetId) => call<void>('gui_runtime_cleanup_auxiliary_shell', { targetId }),
     runtimeCreateSession: (id, expectedRevision, name) => call<TargetDto>('gui_runtime_create_session', { id, expectedRevision, name }),
     runtimeHosts: () => call<RuntimeHostDto[]>('gui_runtime_hosts'),
     runtimeReorderConnections: (kind, expectedIds, orderedIds) => call<void>('gui_runtime_reorder_connections', { kind, expectedIds, orderedIds }),
@@ -71,8 +72,8 @@ export function createMobileTauriTransport(): Transport {
     runtimeDeleteHost: (id, expectedRevision) => call<void>('gui_runtime_delete_host', { id, expectedRevision }),
     runtimeTestHost: (id, expectedRevision) => call<RuntimeHostTestDto>('gui_runtime_test_host', { id, expectedRevision }),
     // --- shared Transport contract over backend-issued target ids ---
-    open: (targetId, rows, cols) =>
-      call<SessionDto>('mobile_open', { targetId, rows, cols }),
+    open: (targetId, rows, cols, allowTakeover) =>
+      call<SessionDto>('mobile_open', { targetId, rows, cols, allowTakeover }),
     poll: (sessionId) => call<OutputDto>('mobile_poll', { sessionId }),
     write: (sessionId, bytes, terminalReply) => call<void>('mobile_write', { sessionId, bytes, ...(terminalReply ? { terminalReply: true } : {}) }),
     resize: (sessionId, rows, cols) =>

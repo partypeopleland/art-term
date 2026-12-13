@@ -288,19 +288,34 @@ sys.stdout.buffer.write(p.stdout);sys.stderr.buffer.write(p.stderr);sys.exit(p.r
             status = Path(f'/proc/{helper.pid}/status').read_text()
             result['builtWorkerRssKiB'] = int(re.search(r'VmRSS:\s+(\d+)', status)[1])
             if lease:
-                # Real wall-clock boundary: keep at 65s extends an original 120s lease.
-                time.sleep(59)
-                time.sleep(6)
-                require(request('keep', epoch=candidate['epoch'])['type'] == 'ack', 'lease keep')
-                time.sleep(59)
-                time.sleep(6)
-                require(request('older', epoch=candidate['epoch'], before=candidate['start'], limit=256)['type'] == 'page', 'sliding lease survives 130s total')
-                time.sleep(59)
-                time.sleep(59)
-                time.sleep(3)
-                require(request('keep', epoch=candidate['epoch'])['kind'] == 'expired', 'idle lease expires at 120s')
+                # The optional pressure test may already have replaced the earlier epochs.
+                # Open and acknowledge a fresh snapshot with a real older page for the lease test.
+                if r5:
+                    require(request('ack', epoch=recovered['epoch'])['type'] == 'ack', 'recovered frame displayed')
+                else:
+                    require(request('ack', epoch=maximum['epoch'])['type'] == 'ack', 'maximum displayed')
+                os.write(master, b"for i in $(seq 1 600); do printf 'LEASE-%04d\\n' \"$i\"; done\n")
+                deadline = time.monotonic() + 5
+                while b'LEASE-0600' not in tmux('capture-pane', '-p', '-J', '-S', '-', '-t', 'work:0.0'):
+                    require(time.monotonic() < deadline, 'lease producer deadline')
+                    time.sleep(.02)
+                time.sleep(.51)
+                lease_page = request('viewport')
+                require(lease_page['type'] == 'page' and lease_page['hasOlder'], 'lease page has older rows')
+                lease_epoch = lease_page['epoch']
+                require(request('ack', epoch=lease_epoch)['type'] == 'ack', 'lease page displayed')
+                # Keep at 65s extends the original 120s lease.
+                time.sleep(65)
+                require(request('keep', epoch=lease_epoch)['type'] == 'ack', 'lease keep')
+                time.sleep(65)
+                require(request('older', epoch=lease_epoch, before=lease_page['start'], limit=256)['type'] == 'page', 'sliding lease survives 130s total')
+                # Keep the worker alive without renewing the snapshot being measured.
+                time.sleep(65)
+                require(request('keep', epoch=lease_epoch + 1000)['kind'] == 'expired', 'unrelated epoch remains expired')
+                time.sleep(56)
+                require(request('keep', epoch=lease_epoch)['kind'] == 'expired', 'untouched lease expires at 120s')
                 fresh = request('viewport')
-                require(fresh['type'] == 'page' and fresh['epoch'] != candidate['epoch'], 'explicit latest recovers expired epoch')
+                require(fresh['type'] == 'page' and fresh['epoch'] != lease_epoch, 'explicit latest recovers expired epoch')
                 result['realSlidingLeaseAndExpiry'] = True
             require(request('close')['type'] == 'ack', 'close')
             helper.wait(timeout=3)

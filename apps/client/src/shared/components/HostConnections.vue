@@ -48,8 +48,34 @@ function toggleConnections(): void {
   if ((group.value?.targets.length ?? 0) > 1) expanded.value = !expanded.value
   void load()
 }
-function attach(target: TargetDto): void {
-  if (!busy.value && group.value && target.running && props.active && !document.hidden) emit('open', group.value, target)
+function targetEnabled(target: TargetDto): boolean {
+  return target.phase === 'auxiliary' ? !!props.transport.runtimeCleanupAuxiliaryShell : target.running
+}
+function targetTitle(target: TargetDto): string {
+  if (target.phase === 'auxiliary') return '清理殘留的輔助 Shell'
+  return target.phase === 'attached' ? '接管此連線，會中斷原連線' : 'Attach 此連線'
+}
+async function attach(target: TargetDto): Promise<void> {
+  if (busy.value || !group.value || !props.active || document.hidden || !targetEnabled(target)) return
+  if (target.phase !== 'auxiliary') {
+    emit('open', group.value, target)
+    return
+  }
+  if (!window.confirm('清理這個已分離的輔助 Shell？')) return
+  const profile = { ...props.profile }
+  const ticket = ++generation
+  busy.value = true
+  error.value = ''
+  try {
+    await props.transport.runtimeCleanupAuxiliaryShell!(target.id)
+  } catch (cause) {
+    if (current(ticket, profile)) error.value = hostErrorText(cause, '清理失敗，請重新整理後重試。')
+  } finally {
+    if (current(ticket, profile)) {
+      busy.value = false
+      if (!error.value) void load(true)
+    }
+  }
 }
 async function create(): Promise<void> {
   if (busy.value || creating.value || !props.active || document.hidden || !props.transport.runtimeCreateHistorySession) return
@@ -97,11 +123,11 @@ onBeforeUnmount(() => { alive = false; cancelPending(); document.removeEventList
         <span v-else-if="error && !group?.targets.length" class="session-empty">讀取失敗</span>
         <div v-if="(group?.targets.length ?? 0) > 1" class="connection-summary-row">
           <button v-if="!expanded" class="attach-button connection-summary" :disabled="busy" :aria-expanded="false" @click="toggleConnections"><span>連線數:{{ String(group?.targets.length ?? 0).padStart(2, '0') }}</span></button>
-          <button v-else class="attach-button" :disabled="busy || !group!.targets[0].running" :title="group!.targets[0].phase === 'attached' ? '接管此連線，會中斷原連線' : 'Attach 此連線'" @click="attach(group!.targets[0])"><span>{{ group!.targets[0].label }}</span><small v-if="group!.targets[0].phase === 'attached'">接管</small><span v-else class="attach-arrow" aria-hidden="true">↗</span></button>
+          <button v-else class="attach-button" :disabled="busy || !targetEnabled(group!.targets[0])" :title="targetTitle(group!.targets[0])" @click="attach(group!.targets[0])"><span>{{ group!.targets[0].label }}</span><small v-if="group!.targets[0].phase === 'attached'">接管</small><small v-else-if="group!.targets[0].phase === 'auxiliary'">清理</small><span v-else class="attach-arrow" aria-hidden="true">↗</span></button>
         </div>
         <template v-if="expanded || (group?.targets.length ?? 0) <= 1">
           <div v-for="target in ((group?.targets.length ?? 0) > 1 ? group!.targets.slice(1) : group?.targets ?? [])" :key="target.id" class="connection-summary-row">
-            <button class="attach-button" :disabled="busy || !target.running" :title="target.phase === 'attached' ? '接管此連線，會中斷原連線' : 'Attach 此連線'" @click="attach(target)"><span>{{ target.label }}</span><small v-if="target.phase === 'attached'">接管</small><span v-else class="attach-arrow" aria-hidden="true">↗</span></button>
+            <button class="attach-button" :disabled="busy || !targetEnabled(target)" :title="targetTitle(target)" @click="attach(target)"><span>{{ target.label }}</span><small v-if="target.phase === 'attached'">接管</small><small v-else-if="target.phase === 'auxiliary'">清理</small><span v-else class="attach-arrow" aria-hidden="true">↗</span></button>
           </div>
         </template>
       </div>

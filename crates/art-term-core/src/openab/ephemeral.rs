@@ -4,7 +4,7 @@
 //! attaches with the minted token and guarantees a bounded DELETE plus
 //! ownership release — on success, error, cancel, or drop.
 use super::{
-    api::{AdminClient, SessionGrant},
+    api::{AdminClient, ApiError, SessionGrant},
     profiles::HostSnapshot,
     session::{SessionBinding, SessionError, SessionHandle},
 };
@@ -16,8 +16,15 @@ use tokio::sync::watch;
 /// Regression scripts across every platform identify App-owned shells by
 /// this exact prefix; it must never change.
 pub(crate) const SHELL_PREFIX: &str = "mcshot-";
-/// One bounded DELETE attempt during `close`; cleanup failure keeps the
-/// name owned.
+pub fn is_auxiliary_shell_name(name: &str) -> bool {
+    name.strip_prefix(SHELL_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 24
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+/// Total cleanup time for DELETE and any transient retries.
 const CLEANUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `mcshot-` + 24 random hex — a valid `[a-z0-9-]{1,32}` name.
@@ -142,7 +149,7 @@ impl EphemeralShell {
     pub(crate) fn take_handle(&mut self) -> Option<SessionHandle> {
         self.handle.take()
     }
-    /// Shutdown the handle, then one bounded DELETE; the ownership mark is
+    /// Shutdown the handle, then run bounded cleanup; the ownership mark is
     /// released only when the DELETE succeeds or the Shell is already gone.
     pub(crate) async fn close(mut self) {
         if let Some(handle) = self.handle.take() {
@@ -150,16 +157,13 @@ impl EphemeralShell {
         }
         self.delete().await;
     }
-    /// One bounded DELETE attempt; releases the mark on success or on a
+    /// Bounded DELETE with transient retries; releases the mark on success or on a
     /// proven-missing Shell. Safe to call repeatedly.
     pub(crate) async fn delete(&mut self) {
         let Some(host) = self.host.as_ref() else {
             return;
         };
-        if matches!(
-            tokio::time::timeout(CLEANUP_DEADLINE, self.api.delete(host, &self.name)).await,
-            Ok(Ok(())) | Ok(Err(super::api::ApiError::SessionMissing))
-        ) {
+        if delete_owned(&self.api, host, &self.name).await {
             self.disarm();
         }
     }
@@ -170,6 +174,24 @@ impl EphemeralShell {
         self.host = None;
     }
 }
+async fn delete_owned(api: &AdminClient, host: &HostSnapshot, name: &str) -> bool {
+    tokio::time::timeout(CLEANUP_DEADLINE, async {
+        for delay in [0, 100, 250] {
+            if delay != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            match api.delete(host, name).await {
+                Ok(()) | Err(ApiError::SessionMissing) => return true,
+                Err(ApiError::Transport | ApiError::Timeout | ApiError::GatewayUnavailable) => (),
+                Err(_) => return false,
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Pends until the caller's cancel channel reports a change; without a
 /// channel it never resolves, leaving the deadline arm as the only exit.
 async fn wait_cancel(cancel: Option<&mut watch::Receiver<u64>>) {
@@ -190,10 +212,7 @@ impl Drop for EphemeralShell {
         let ownership = self.ownership.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                if matches!(
-                    tokio::time::timeout(CLEANUP_DEADLINE, api.delete(&host, &name)).await,
-                    Ok(Ok(())) | Ok(Err(super::api::ApiError::SessionMissing))
-                ) {
+                if delete_owned(&api, &host, &name).await {
                     ownership.unmark(&name);
                 }
             });

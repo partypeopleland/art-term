@@ -2,6 +2,8 @@ import type { IBufferRange, ILink, Terminal } from '@xterm/xterm'
 
 export type LinkOpener = (url: string) => void | Promise<void>
 
+type TerminalLink = { url: string; opaque: boolean }
+
 export function isTerminalWebUrl(url: string): boolean {
   if (new TextEncoder().encode(url).length > 8192 || /[\s\u0000-\u001f\u007f-\u009f]/u.test(url) || !/^https?:\/\//i.test(url)) return false
   try { const parsed = new URL(url); return ['http:', 'https:'].includes(parsed.protocol) && !!parsed.hostname } catch { return false }
@@ -73,11 +75,12 @@ export function attachTerminalLinks(host: HTMLElement, term: Terminal, openLink:
   host.append(notice)
   let disposed = false, timer: ReturnType<typeof setTimeout> | undefined, generation = 0
   let hovered: { text: string; range: IBufferRange } | undefined
-  let press: { text: string; x: number; y: number; touch: boolean; moved: boolean; started: number } | undefined
+  let press: { link: TerminalLink; x: number; y: number; touch: boolean; moved: boolean; started: number } | undefined
   const stop = (event: Event) => { event.preventDefault(); event.stopImmediatePropagation() }
-  const activate: ILink['activate'] = (event, url) => {
+  const activate = (event: MouseEvent, url: string, opaque = false): void => {
     stop(event)
     if (disposed || !isTerminalWebUrl(url)) return
+    if (opaque && !window.confirm('開啟連結？\n' + new URL(url).href)) return
     const current = ++generation
     clearTimeout(timer); notice.hidden = true
     try {
@@ -93,23 +96,27 @@ export function attachTerminalLinks(host: HTMLElement, term: Terminal, openLink:
     timer = setTimeout(() => { notice.hidden = true }, 2500)
   }
   term.options.linkHandler = {
-    activate,
+    activate: (event, url) => activate(event, url, true),
     hover: (_event, text, range) => { hovered = { text, range } },
     leave: () => { hovered = undefined }
   }
   const provider = term.registerLinkProvider({ provideLinks: (y, callback) => callback(linksForLine(term, y, activate)) })
-  function at(clientX: number, clientY: number): string | undefined {
+  function at(clientX: number, clientY: number): TerminalLink | undefined {
     const rect = screen.getBoundingClientRect()
     if (!rect.width || !rect.height || clientX < rect.left || clientX >= rect.right || clientY < rect.top || clientY >= rect.bottom) return
     const x = Math.floor((clientX - rect.left) * term.cols / rect.width) + 1
     const y = Math.floor((clientY - rect.top) * term.rows / rect.height) + term.buffer.active.viewportY + 1
-    return (hovered && contains(hovered.range, x, y) ? hovered.text : undefined) ??
-      linksForLine(term, y, activate).find(link => contains(link.range, x, y))?.text
+    if (hovered && contains(hovered.range, x, y)) return { url: hovered.text, opaque: true }
+    const literal = linksForLine(term, y, activate).find(link => contains(link.range, x, y))
+    return literal ? { url: literal.text, opaque: false } : undefined
+  }
+  function unchanged(pending: TerminalLink, current: TerminalLink | undefined): boolean {
+    return current?.url === pending.url && current.opaque === pending.opaque
   }
   function mouseDown(event: MouseEvent): void {
     if (event.button !== 0) return
-    const text = at(event.clientX, event.clientY)
-    press = text ? { text, x: event.clientX, y: event.clientY, touch: false, moved: false, started: performance.now() } : undefined
+    const link = at(event.clientX, event.clientY)
+    press = link ? { link, x: event.clientX, y: event.clientY, touch: false, moved: false, started: performance.now() } : undefined
     if (press) stop(event)
   }
   function mouseMove(event: MouseEvent): void {
@@ -120,13 +127,15 @@ export function attachTerminalLinks(host: HTMLElement, term: Terminal, openLink:
     const pending = press
     press = undefined
     stop(event)
-    if (!pending.moved && performance.now() - pending.started < 500 && Math.hypot(event.clientX - pending.x, event.clientY - pending.y) <= 5 && at(event.clientX, event.clientY) === pending.text) activate(event, pending.text)
+    if (!pending.moved && performance.now() - pending.started < 500 &&
+        Math.hypot(event.clientX - pending.x, event.clientY - pending.y) <= 5 &&
+        unchanged(pending.link, at(event.clientX, event.clientY))) activate(event, pending.link.url, pending.link.opaque)
   }
   function touchStart(event: TouchEvent): void {
     press = undefined
     if (event.touches.length !== 1) return
-    const finger = event.touches[0], text = at(finger.clientX, finger.clientY)
-    if (text) press = { text, x: finger.clientX, y: finger.clientY, touch: true, moved: false, started: performance.now() }
+    const finger = event.touches[0], link = at(finger.clientX, finger.clientY)
+    if (link) press = { link, x: finger.clientX, y: finger.clientY, touch: true, moved: false, started: performance.now() }
   }
   function touchMove(event: TouchEvent): void {
     if (!press?.touch) return
@@ -137,9 +146,11 @@ export function attachTerminalLinks(host: HTMLElement, term: Terminal, openLink:
     if (!press?.touch) return
     const pending = press, finger = event.changedTouches[0]
     press = undefined
-    if (performance.now() - pending.started >= 500 || pending.moved || event.touches.length || !finger || Math.hypot(finger.clientX - pending.x, finger.clientY - pending.y) >= 5 || at(finger.clientX, finger.clientY) !== pending.text) return
+    if (performance.now() - pending.started >= 500 || pending.moved || event.touches.length || !finger ||
+        Math.hypot(finger.clientX - pending.x, finger.clientY - pending.y) >= 5 ||
+        !unchanged(pending.link, at(finger.clientX, finger.clientY))) return
     // Prevent the compatibility mouse events from reaching Codex's URL opener.
-    activate(event as unknown as MouseEvent, pending.text)
+    activate(event as unknown as MouseEvent, pending.link.url, pending.link.opaque)
   }
   const cancel = () => { press = undefined; hovered = undefined }
   const click = (event: MouseEvent) => { if (at(event.clientX, event.clientY)) stop(event) }

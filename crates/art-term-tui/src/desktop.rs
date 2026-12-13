@@ -147,7 +147,9 @@ impl Desktop {
                 .any(|p| p.id == screen.id && p.revision == screen.revision)
             {
                 view.state = DesktopState::Unknown;
-                view.notice = Some("桌面設定已變更，請重新選擇桌面。");
+                view.notice = Some(
+                    "Screen 設定已變更。遠端工具仍可能沿用舊授權，請取消工具或重新選擇 Screen。",
+                );
             }
         }
         Ok(view)
@@ -573,6 +575,14 @@ mod tests {
             receiver.try_recv().is_err(),
             "profile deletion must not implicitly clear the broker"
         );
+        assert!(desktop
+            .view()
+            .unwrap()
+            .notice
+            .unwrap()
+            .contains("仍可能沿用舊授權"));
+        desktop.request(DesktopRequest::Clear).unwrap();
+        assert_eq!(receiver.recv().await, Some(DesktopRequest::Clear));
         desktop
             .store
             .delete(

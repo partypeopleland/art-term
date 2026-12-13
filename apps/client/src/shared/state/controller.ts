@@ -67,7 +67,15 @@ export function createAppController(
       instanceDesktopsError.value = ''
       for (const tab of tabs) {
         const selected = tab.instanceDesktop
-        if (selected && !list.some(item => item.id === selected.id && item.revision === selected.revision)) void clearInstance(tab)
+        if (selected && !list.some(item => item.id === selected.id && item.revision === selected.revision)) {
+          invalidateCapture(tab)
+          tab.desktopEnabled = false
+          tab.instanceToolReady = false
+          tab.shot = null
+          tab.shotError = ''
+          tab.desktopMsg = ''
+          tab.desktopError = 'Screen 設定已變更。遠端工具仍可能沿用舊授權，請取消工具或重新選擇 Screen。'
+        }
       }
     } catch {
       if (disposed || generation !== instanceCatalogGen) return
@@ -162,12 +170,15 @@ export function createAppController(
   }
 
   function openTarget(host: HostUiState, target: TargetDto, withDesktop: boolean): void {
+    if (target.phase === 'auxiliary') return
     const existing = tabs.find(
       (t) => t.targetId === target.id && t.hostId === host.dto.id && !t.closed && !t.paneOf
     )
     if (existing) {
       setActive(existing.key)
       if (existing.status === 'exited' || existing.status === 'error') {
+        if (target.phase === 'attached' && !confirmTakeover()) return
+        existing.allowTakeover = target.phase === 'attached'
         reopenTab(existing, withDesktop)
       } else if (withDesktop && !existing.desktopEnabled) {
         void setDesktop(existing, true)
@@ -179,6 +190,8 @@ export function createAppController(
       uiNotice.value = `已達 ${MAX_TABS} 連線上限（含分割窗格）`
       return
     }
+    const attached = target.phase === 'attached'
+    if (attached && !confirmTakeover()) return
     uiNotice.value = ''
     const tab = reactive<TabState>(newTabState({
       key: `${host.dto.id}::${target.id}`,
@@ -190,9 +203,14 @@ export function createAppController(
       paneOf: null,
       wantDesktop: withDesktop
     }))
+    tab.allowTakeover = attached
     tabs.push(tab)
     activeKey.value = tab.key
     // Session opens in attachTerminal once the pane mounted and fit().
+  }
+
+  function confirmTakeover(): boolean {
+    return window.confirm('此 Shell 已連接到另一個工作階段。要接管連線嗎？')
   }
 
   function attachTerminal(tab: TabState, handle: TerminalHandle): void {
@@ -422,9 +440,13 @@ export function createAppController(
     tab.errorMsg = ''
     const { rows, cols } = tab.term
     tab.lastSize = { rows, cols }
+    const allowTakeover = tab.allowTakeover
+    tab.allowTakeover = false
     let session
     try {
-      session = await transport.open(tab.targetId, rows, cols)
+      session = await (allowTakeover
+        ? transport.open(tab.targetId, rows, cols, true)
+        : transport.open(tab.targetId, rows, cols))
     } catch (e) {
       if (!tab.closed && tab.connectionGen === generation) {
         const conn = asConnectionError(e)
@@ -441,7 +463,7 @@ export function createAppController(
     }
     if (tab.closed || (hidden && options.backgroundConnection !== 'keep') || disposed || tab.connectionGen !== generation) {
       // Late open after local close — detach the new session, keep remote alive.
-      transport.close(session.id).catch(() => undefined)
+      closeSession(session.id)
       return
     }
     tab.sessionId = session.id
@@ -532,6 +554,18 @@ export function createAppController(
     void openSession(tab, withDesktop)
   }
 
+  function reportConnectionFailure(operation: 'poll' | 'render' | 'ack' | 'close', cause: unknown): void {
+    const kind = asConnectionError(cause)?.kind
+    console.warn('art-term connection operation failed', {
+      operation,
+      kind: kind && Object.hasOwn(KIND_FALLBACK, kind) ? kind : 'unknown'
+    })
+  }
+
+  function closeSession(sessionId: string): Promise<void> {
+    return transport.close(sessionId).catch(error => reportConnectionFailure('close', error))
+  }
+
   async function pollLoop(tab: TabState, sessionId: string): Promise<void> {
     for (;;) {
       if (disposed || tab.closed || tab.sessionId !== sessionId) return
@@ -539,6 +573,7 @@ export function createAppController(
       try {
         out = await transport.poll(sessionId)
       } catch (e) {
+        reportConnectionFailure('poll', e)
         if (!tab.closed && tab.sessionId === sessionId) {
           const conn = asConnectionError(e)
           if (tab.runtimeAgent && conn && RUNTIME_TERMINAL_KINDS.has(conn.kind)) {
@@ -550,13 +585,14 @@ export function createAppController(
           tab.errorMsg = errText(e)
           tab.sessionId = null
           invalidateCapture(tab)
-          void transport.close(sessionId).catch(() => undefined)
+          void closeSession(sessionId)
           resumeAfterBackground(tab)
         }
         return
       }
       if (disposed || tab.closed || tab.sessionId !== sessionId) return
       if (out.runtime) {
+        let operation: 'render' | 'ack' = 'render'
         try {
           for (const event of out.runtime.events) {
             if (disposed || tab.closed || tab.sessionId !== sessionId) return
@@ -574,6 +610,7 @@ export function createAppController(
             }
           }
           if (disposed || tab.closed || tab.sessionId !== sessionId) return
+          operation = 'ack'
           if (!transport.runtimeAck) throw new Error('此版本無法確認遠端輸出')
           if (out.runtime.batchId !== 0) await transport.runtimeAck(sessionId, out.runtime.batchId, out.runtime.localGeneration)
           const healthySince = runtimeRecoveryHealthySince.get(tab.key)
@@ -584,6 +621,7 @@ export function createAppController(
             runtimeRecoveryAttempts.delete(tab.key)
           }
         } catch (e) {
+          reportConnectionFailure(operation, e)
           if (!tab.closed && tab.sessionId === sessionId) {
             const conn = asConnectionError(e)
             if (tab.runtimeAgent && conn && RUNTIME_TERMINAL_KINDS.has(conn.kind)) {
@@ -595,7 +633,7 @@ export function createAppController(
             tab.errorMsg = connErrText(e)
             tab.writeBuf = []
             tab.sessionId = null
-            void transport.close(sessionId).catch(() => undefined)
+            void closeSession(sessionId)
           }
           return
         }
@@ -624,7 +662,7 @@ export function createAppController(
               tab.notice = KIND_FALLBACK.retryExhausted
             }
             tab.sessionId = null
-            void transport.close(sessionId).catch(() => undefined)
+            void closeSession(sessionId)
           }
           return
         }
@@ -649,7 +687,7 @@ export function createAppController(
         tab.status = 'exited'
         tab.sessionId = null
         invalidateCapture(tab)
-        void transport.close(sessionId).catch(() => undefined)
+        void closeSession(sessionId)
         resumeAfterBackground(tab)
         return
       }
@@ -797,7 +835,7 @@ export function createAppController(
         if (parent.focusedLeafId === tab.key) parent.focusedLeafId = parent.key
       }
     }
-    if (sid) await transport.close(sid).catch(() => undefined)
+    if (sid) await closeSession(sid)
   }
 
   async function detachTab(tab: TabState): Promise<void> {
@@ -815,7 +853,7 @@ export function createAppController(
     tab.desktopEnabled = false
     tab.notice = '本機已中斷；可重新連線續接遠端工作'
     invalidateCapture(tab)
-    if (sid) await transport.close(sid).catch(() => undefined)
+    if (sid) await closeSession(sid)
   }
 
   const foregroundResume = new Map<string, boolean>()
@@ -833,7 +871,7 @@ export function createAppController(
       runtimeRecovery.delete(tab.key)
       tab.notice = KIND_FALLBACK.retryExhausted
       tab.sessionId = null
-      void transport.close(sessionId).catch(() => undefined)
+      void closeSession(sessionId)
       return
     }
     runtimeRecoveryAttempts.set(tab.key, attempts + 1)
@@ -845,7 +883,7 @@ export function createAppController(
     try {
       await transport.runtimeRecover(sessionId)
       if (tab.closed || disposed || tab.connectionGen !== generation) {
-        void transport.close(sessionId).catch(() => undefined)
+        void closeSession(sessionId)
         return
       }
       runtimeRecovery.delete(tab.key)
@@ -879,7 +917,7 @@ export function createAppController(
           tab.sessionId = null
         }
       }
-      void transport.close(sessionId).catch(() => undefined)
+      void closeSession(sessionId)
     } finally { runtimeRecovering.delete(tab.key) }
   }
   function resumeAfterBackground(tab: TabState): void {
@@ -938,7 +976,7 @@ export function createAppController(
       tab.pendingSize = null
       const sessionId = tab.sessionId
       tab.sessionId = null
-      if (sessionId) void transport.close(sessionId).catch(() => undefined)
+      if (sessionId) void closeSession(sessionId)
     }
     runtimeRecovery.clear()
     runtimeRecoveryAttempts.clear()

@@ -102,6 +102,60 @@ describe('direct Screen selection', () => {
       expect(t.instanceClear).toHaveBeenCalledOnce()
     } finally { c.dispose() }
   })
+  it.each([{ screens: [] }, { screens: [{ ...A, revision: 2 }] }])('stops a stale Screen locally and leaves revocation explicit (%j)', async ({ screens }) => {
+    const { controller: c, transport: t, tab } = setup()
+    const capture = deferred<void>()
+    try {
+      await flush(); await c.selectInstance(tab, A); await flush()
+      expect(tab.shot).toBeTruthy()
+      t.screenshotGate = capture.promise
+      c.manualCapture(); await flush()
+      Object.assign(t, { instanceDesktops: vi.fn(async () => screens) })
+      await c.loadInstanceDesktops()
+      capture.resolve(); await flush()
+      expect(t.instanceClear).not.toHaveBeenCalled()
+      expect(tab.instanceDesktop).toEqual(A)
+      expect(tab.desktopEnabled).toBe(false)
+      expect(tab.instanceToolReady).toBe(false)
+      expect(tab.shot).toBeNull()
+      expect(tab.desktopError).toContain('仍可能沿用舊授權')
+      await c.clearInstance(tab)
+      expect(t.instanceClear).toHaveBeenCalledOnce()
+      expect(tab.instanceDesktop).toBeNull()
+    } finally { capture.resolve(); c.dispose() }
+  })
+  it('keeps a failed clear available to retry without showing a live preview or tools', async () => {
+    const { controller: c, transport: t, tab } = setup()
+    try {
+      await flush()
+      await c.selectInstance(tab, A)
+      t.instanceClear = vi.fn().mockRejectedValueOnce(new Error('transient failure')).mockResolvedValueOnce(undefined)
+      await c.clearInstance(tab)
+      expect(tab.instanceDesktop?.id).toBe(A.id)
+      expect(tab.desktopEnabled).toBe(false)
+      expect(tab.instanceToolReady).toBe(false)
+      expect(tab.shot).toBeNull()
+      expect(tab.desktopError).toContain('尚未確認')
+      await c.clearInstance(tab)
+      expect(t.instanceClear).toHaveBeenCalledTimes(2)
+      expect(tab.instanceDesktop).toBeNull()
+    } finally { c.dispose() }
+  })
+  it('leaves a failed switch available for cleanup through the previous Screen', async () => {
+    const { controller: c, transport: t, tab } = setup()
+    try {
+      await flush()
+      await c.selectInstance(tab, A)
+      t.instanceSelect = vi.fn(async () => { throw new Error('transient failure') })
+      await c.selectInstance(tab, B)
+      expect(tab.instanceDesktop?.id).toBe(A.id)
+      expect(tab.instanceToolReady).toBe(false)
+      expect(tab.desktopEnabled).toBe(false)
+      expect(tab.shot).toBeNull()
+      await c.clearInstance(tab)
+      expect(tab.instanceDesktop).toBeNull()
+    } finally { c.dispose() }
+  })
   it('retains the selected Screen last frame when capture fails and clears the error on recovery', async () => {
     const { controller: c, transport: t, tab } = setup()
     try {

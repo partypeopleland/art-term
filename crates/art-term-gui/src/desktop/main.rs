@@ -75,6 +75,7 @@ async fn gui_open(
     target_id: String,
     rows: u16,
     cols: u16,
+    allow_takeover: Option<bool>,
 ) -> Reply<SessionDto> {
     // Only runtime-issued targets exist; any other opaque id is stale
     // input and fails closed without reaching a backend.
@@ -84,7 +85,13 @@ async fn gui_open(
         ));
     }
     runtime
-        .open(&hosts, &target_id, rows, cols)
+        .open(
+            &hosts,
+            &target_id,
+            rows,
+            cols,
+            allow_takeover.unwrap_or(false),
+        )
         .await
         .map_err(Into::into)
 }
@@ -355,7 +362,20 @@ fn main() {
         }
     };
     let shutting_down = Arc::new(AtomicBool::new(false));
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(
+        tauri::plugin::Builder::<tauri::Wry, ()>::new("windows-navigation")
+            .on_navigation(|_, url| {
+                url.scheme() == "http"
+                    && url.host_str() == Some("tauri.localhost")
+                    && url.port().is_none()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .build(),
+    );
+    let app = builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
@@ -427,6 +447,7 @@ fn main() {
             gui_runtime_delete_host,
             gui_runtime_test_host,
             gui_runtime_sessions,
+            crate::runtime_sessions::gui_runtime_cleanup_auxiliary_shell,
             gui_runtime_create_session,
             gui_runtime_create_history_session,
             gui_runtime_delete_session,

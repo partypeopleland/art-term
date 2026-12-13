@@ -182,14 +182,6 @@ impl RuntimeSessions {
         );
         // A live binding, rather than a saved Host capability, authorizes this per-tab selection.
         Self::native_binding(hosts, &conn)?;
-        let previous = conn
-            .selected_desktop
-            .lock()
-            .map_err(|_| anyhow::anyhow!("桌面狀態不可用"))?
-            .take();
-        if previous.is_some() {
-            let _ = Self::configure_tools(hosts, &conn, BrokerCommand::Clear).await;
-        }
         let snapshot = hosts
             .store()
             .map_err(|_| anyhow::anyhow!("設定不可用"))?
@@ -201,6 +193,15 @@ impl RuntimeSessions {
         tokio::select! {
             _ = cancel.changed() => anyhow::bail!("桌面選擇已取消"),
             result = art_term_core::instance_mcp::screenshot(snapshot) => { result?; }
+        }
+        anyhow::ensure!(*conn.preview_cancel.borrow() == epoch, "桌面選擇已取消");
+        let has_previous = conn
+            .selected_desktop
+            .lock()
+            .map_err(|_| anyhow::anyhow!("桌面狀態不可用"))?
+            .is_some();
+        if has_previous {
+            Self::clear_selected(hosts, &conn).await?;
         }
         anyhow::ensure!(*conn.preview_cancel.borrow() == epoch, "桌面選擇已取消");
         let tool_ready = Self::configure_selected(hosts, &conn, &profile).await?;
@@ -233,11 +234,16 @@ impl RuntimeSessions {
         conn.desktop_enabled.store(false, Ordering::SeqCst);
         conn.preview_cancel.send_modify(|n| *n = n.wrapping_add(1));
         let _guard = conn.desktop_operation.lock().await;
+        Self::clear_selected(hosts, &conn).await
+    }
+
+    async fn clear_selected(hosts: &RuntimeHosts, conn: &Arc<Connection>) -> anyhow::Result<()> {
+        let status = Self::configure_tools(hosts, conn, BrokerCommand::Clear).await?;
+        anyhow::ensure!(status.is_cleared(), "遠端工具取消尚未確認");
         *conn
             .selected_desktop
             .lock()
             .map_err(|_| anyhow::anyhow!("桌面狀態不可用"))? = None;
-        Self::configure_tools(hosts, &conn, BrokerCommand::Clear).await?;
         Ok(())
     }
 }

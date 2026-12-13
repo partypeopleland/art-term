@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMobileXtermTerminal, type TerminalHandle } from '../src/shared/terminal/handle'
-import { tmuxHistoryPosition } from '../src/mobile/scroll'
+import { tmuxHistoryPosition } from '../src/shared/terminal/scroll'
 
 vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
 window.matchMedia = (() => ({ matches: false, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
