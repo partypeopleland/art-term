@@ -254,9 +254,8 @@ jobs:
           path: release
           merge-multiple: true
 
-      - name: Publish GitHub Release
+      - name: Assemble release metadata
         env:
-          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         working-directory: release
@@ -303,5 +302,36 @@ jobs:
           )
           for asset in "${assets[@]}"; do test -s "$asset"; done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
-          gh release create "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt \
-            --verify-tag --title "art-term $RELEASE_TAG" --notes-file "$notes"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/client/package-lock.json
+
+      - name: Install the locked Tauri signer
+        run: npm --prefix apps/client ci --ignore-scripts
+
+      - name: Sign release checksums
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        working-directory: release
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY"
+          node ../apps/client/node_modules/@tauri-apps/cli/tauri.js signer sign \
+            --app-version "${RELEASE_TAG#v}" SHA256SUMS.txt
+          test -s SHA256SUMS.txt.sig
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        working-directory: release
+        run: |
+          version="${RELEASE_TAG#v}"
+          gh release create "$RELEASE_TAG" "art-term-$version"-* latest.json \
+            SHA256SUMS.txt SHA256SUMS.txt.sig --verify-tag \
+            --title "art-term $RELEASE_TAG" --notes-file "$GITHUB_WORKSPACE/docs/report/${RELEASE_TAG#v}.md"

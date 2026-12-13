@@ -218,13 +218,30 @@ impl ReleaseClient {
         &self,
         release: &LatestRelease,
     ) -> Result<HashMap<String, String>, ReleaseError> {
-        let asset = release
-            .asset(SHA256SUMS_NAME)
-            .ok_or_else(|| ReleaseError::MissingAsset(SHA256SUMS_NAME.to_string()))?;
-        let bytes = self.metadata_bytes(asset).await?;
+        self.verified_sha256_sums(release, |_| Ok(())).await
+    }
+
+    pub async fn verified_sha256_sums(
+        &self,
+        release: &LatestRelease,
+        verify: impl FnOnce(&[u8]) -> Result<(), ReleaseError>,
+    ) -> Result<HashMap<String, String>, ReleaseError> {
+        let bytes = self.release_metadata(release, SHA256SUMS_NAME).await?;
+        verify(&bytes)?;
         let text = String::from_utf8(bytes)
             .map_err(|error| ReleaseError::Decode(format!("SHA256SUMS is not UTF-8: {error}")))?;
         parse_sha256_sums(&text)
+    }
+
+    pub async fn release_metadata(
+        &self,
+        release: &LatestRelease,
+        name: &str,
+    ) -> Result<Vec<u8>, ReleaseError> {
+        let asset = release
+            .asset(name)
+            .ok_or_else(|| ReleaseError::MissingAsset(name.to_string()))?;
+        self.metadata_bytes(asset).await
     }
 
     pub async fn download_verified_asset(
