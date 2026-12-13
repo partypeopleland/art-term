@@ -92,6 +92,36 @@ def read_step_log(path: Path) -> str:
     return content.decode(encoding, errors='replace')
 
 
+VALID_STATUSES = {'PASS', 'FAIL', 'NOT_RUN'}
+
+
+def normalize_status(value, fallback: str = 'FAIL') -> tuple[str, str]:
+    """Normalize a runner status to PASS/FAIL/NOT_RUN; unknown values fail closed."""
+    if value is None:
+        return fallback, ''
+    raw = str(value).strip()
+    upper = raw.upper()
+    if upper in VALID_STATUSES:
+        return upper, ''
+    lower = raw.lower()
+    if 'not run' in lower or 'not_run' in lower or lower == 'skipped':
+        return 'NOT_RUN', ''
+    return 'FAIL', f'未知狀態：{raw}'
+
+
+def record_status(record) -> tuple[str, str]:
+    if not isinstance(record, dict):
+        return ('PASS' if record is True else 'FAIL'), ''
+    values = [normalize_status(record[key]) for key in ('status', 'result') if key in record]
+    for status in ('FAIL', 'NOT_RUN'):
+        for value in values:
+            if value[0] == status:
+                return value
+    if 'passed' in record:
+        return ('PASS' if record['passed'] is True else 'FAIL'), ''
+    return ('PASS' if values else 'FAIL'), ''
+
+
 def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]], str]:
     """Use only the result path printed by this invocation, never a stale run."""
     result_path = None
@@ -101,7 +131,7 @@ def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]]
                 candidate = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(candidate, dict) and candidate.get('result'):
+            if isinstance(candidate, dict) and isinstance(candidate.get('result'), str) and candidate['result']:
                 result_path = candidate['result']
                 break
     else:
@@ -118,45 +148,72 @@ def read_native_result(platform: str, output: str) -> tuple[list[dict[str, str]]
         if not path.resolve().is_relative_to((ROOT / 'target').resolve()):
             raise ValueError('result path is outside target')
         data = json.loads(path.read_text(encoding='utf-8-sig'))
+        if not isinstance(data, dict):
+            raise ValueError('expected a result object')
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return [], f'無法讀取本次結果：{type(exc).__name__}'
     rows = []
     if platform == 'host':
-        if not data.get('passed'):
+        cases = data.get('cases')
+        if data.get('passed') is not True:
             rows.append(row('Linux Host', '整體結果', 'FAIL', str(data.get('failure') or 'Host 回歸未通過')))
-        for name, item in data.get('cases', {}).items():
-            passed = bool(item.get('passed')) if isinstance(item, dict) else bool(item)
-            rows.append(row('Linux Host', name, 'PASS' if passed else 'FAIL',
-                            '' if passed else str(item.get('failure', '案例未通過')) if isinstance(item, dict) else '案例未通過'))
+        if not isinstance(cases, dict) or (not cases and data.get('passed') is True):
+            return rows, 'Host 結果缺少案例。'
+        for name, item in cases.items():
+            status, note = record_status(item)
+            failure = item.get('failure', '案例未通過') if isinstance(item, dict) else '案例未通過'
+            rows.append(row('Linux Host', name, status, (note or str(failure)) if status == 'FAIL' else ''))
             if isinstance(item, dict):
-                for check in item.get('checks', []):
-                    ok = bool(check.get('passed'))
-                    rows.append(row(name, check.get('script', 'check'), 'PASS' if ok else 'FAIL',
-                                    '' if ok else str(check.get('error') or f"exit {check.get('exitCode', '?')}")))
-                    for case in check.get('tests', []):
-                        rows.append(row(case.get('module', name), case.get('name', 'test'),
-                                        case.get('status', 'FAIL')))
-        if not data.get('cleanup'):
+                checks = item.get('checks', [])
+                if not isinstance(checks, list) or any(not isinstance(check, dict) for check in checks):
+                    return rows, f'{name} 的檢查格式錯誤。'
+                for check in checks:
+                    status, note = record_status(check)
+                    rows.append(row(name, check.get('script', 'check'), status,
+                                    (note or str(check.get('error') or f"exit {check.get('exitCode', '?')}"))
+                                    if status == 'FAIL' else ''))
+                    tests = check.get('tests', [])
+                    if not isinstance(tests, list) or any(not isinstance(case, dict) for case in tests):
+                        return rows, f'{name} 的子案例格式錯誤。'
+                    for case in tests:
+                        st, note = record_status(case)
+                        rows.append(row(case.get('module', name), case.get('name', 'test'), st, note))
+        if data.get('cleanup') is not True:
             rows.append(row('Linux Host', '測試資源清理', 'FAIL', str(data.get('cleanupFailure', '清理未完成'))))
     else:
-        for step in data.get('steps', []):
+        steps = data.get('steps')
+        if not isinstance(steps, list) or (not steps and data.get('passed') is True):
+            return rows, '原生結果缺少執行步驟。'
+        successful_steps = {
+            step.get('name') for step in steps
+            if isinstance(step, dict) and isinstance(step.get('name'), str)
+            and type(step.get('exitCode')) is int and step['exitCode'] == 0
+        }
+        for step in steps:
+            if not isinstance(step, dict):
+                rows.append(row('回歸步驟', '結果格式', 'FAIL', '步驟必須是物件。'))
+                continue
             name = str(step.get('name', 'step'))
             code = step.get('exitCode', -1)
-            recovered = step.get('recoveredBy')
-            log_path = Path(step.get('log', ''))
+            if type(code) is not int:
+                rows.append(row('回歸步驟', name, 'FAIL', '退出碼必須是整數。'))
+                continue
+            recovery = step.get('recoveredBy')
+            recovered = isinstance(recovery, str) and recovery != name and recovery in successful_steps
+            log_path = Path(step['log']) if isinstance(step.get('log'), str) else Path()
             log = read_step_log(log_path) if log_path.is_file() else ''
             detail = ''
             if code != 0 and not recovered and log:
                 detail = tail_error(log)
             if recovered:
-                detail = f'初始步驟 exit {code}；由 {recovered} 成功接續。'
+                detail = f'初始步驟 exit {code}；由 {recovery} 成功接續。'
             rows.append(row('回歸步驟', name, 'PASS' if code == 0 or recovered else 'FAIL',
                             detail or (f'exit {code}' if code != 0 else '')))
             if name == 'frontend-tests' and log:
                 rows.extend(vitest_rows(log))
             if name in ('native-e2e', 'android-native-e2e') and log:
                 rows.extend(nested_native_rows(log))
-        if not data.get('passed'):
+        if data.get('passed') is not True:
             rows.append(row('回歸步驟', '整體結果', 'FAIL', str(data.get('failure', '原生回歸未通過'))))
     return rows, ''
 
@@ -169,7 +226,7 @@ def nested_native_rows(output: str) -> list[dict[str, str]]:
             value = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(value, dict) and value.get('result'):
+        if isinstance(value, dict) and isinstance(value.get('result'), str) and value['result']:
             path = Path(value['result'])
             break
     if path is None:
@@ -180,31 +237,58 @@ def nested_native_rows(output: str) -> list[dict[str, str]]:
         if not path.resolve().is_relative_to((ROOT / 'target').resolve()):
             raise ValueError('outside target')
         data = json.loads(path.read_text(encoding='utf-8-sig'))
+        if not isinstance(data, dict):
+            raise ValueError('expected a result object')
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return [row('原生 E2E', '案例結果', 'FAIL', f'讀取失敗：{type(exc).__name__}')]
     cases = data.get('scenarios', data.get('cases', {}))
+    if not isinstance(cases, dict) or not cases:
+        return [row('原生 E2E', '案例結果', 'FAIL', str(data.get('failure') or '本次 E2E 結果缺少案例。'))]
     result = []
     for name, case in cases.items():
-        passed = bool(case.get('passed')) if isinstance(case, dict) else bool(case)
-        not_run = isinstance(case, dict) and 'not run' in str(case.get('status', '')).lower()
-        status = 'NOT_RUN' if not_run else 'PASS' if passed else 'FAIL'
+        status, status_note = record_status(case)
         failure = str(case.get('failure', data.get('failure', '案例未通過'))) if isinstance(case, dict) else '案例未通過'
-        result.append(row('原生 E2E', name, status, '' if passed or not_run else failure))
+        detail = '' if status in ('PASS', 'NOT_RUN') else (status_note or failure)
+        result.append(row('原生 E2E', name, status, detail))
         if isinstance(case, dict):
             checks = case.get('checks', [])
             if isinstance(checks, dict):
                 for check_name, value in checks.items():
-                    result.append(row(name, check_name, 'PASS' if passed else 'NOT_RUN',
-                                      '' if value is True else f'觀測值：{value}'))
+                    check_status = status
+                    check_detail = ''
+                    if value is False:
+                        check_status, check_detail = 'FAIL', '觀測值：False'
+                    elif value is None:
+                        check_status, check_detail = ('NOT_RUN' if status == 'NOT_RUN' else 'FAIL'), '觀測值：None'
+                    elif isinstance(value, str):
+                        label = value.partition(':')[0].strip().upper()
+                        if label in {'NOT RUN', 'NOT_RUN', 'SKIPPED'} or value.lower().startswith('not run '):
+                            check_status, check_detail = 'NOT_RUN', value
+                        elif label in {'FAIL', 'FAILED', 'ERROR', 'BLOCKED', 'TIMEOUT', 'UNKNOWN'}:
+                            check_status, check_detail = 'FAIL', value
+                        else:
+                            check_detail = f'觀測值：{value}'
+                    elif value is not True:
+                        check_detail = f'觀測值：{value}'
+                    result.append(row(name, check_name, check_status, check_detail))
+                continue
+            if not isinstance(checks, list):
+                result.append(row(name, '檢查格式', 'FAIL', '檢查必須是陣列或物件。'))
                 continue
             for check in checks:
                 if isinstance(check, dict):
                     check_name = str(check.get('name', check.get('check', 'check')))
-                    ok = bool(check.get('passed', True))
-                    result.append(row(name, check_name, 'PASS' if ok else 'FAIL',
-                                      '' if ok else str(check.get('error', '檢查未通過'))))
+                    check_status, note = record_status(check)
+                    if check_status == 'PASS':
+                        check_status = status
+                    result.append(row(name, check_name, check_status,
+                                      (note or str(check.get('error', '檢查未通過'))) if check_status == 'FAIL' else ''))
                 elif isinstance(check, str):
-                    result.append(row(name, check, 'PASS' if passed else 'NOT_RUN'))
+                    result.append(row(name, check, status))
+                else:
+                    result.append(row(name, '檢查格式', 'FAIL', '檢查項目必須是字串或物件。'))
+    if 'passed' in data and data['passed'] is not True and not any(item['status'] == 'FAIL' for item in result):
+        result.append(row('原生 E2E', '整體結果', 'FAIL', str(data.get('failure') or '原生 E2E 未通過。')))
     return result
 
 

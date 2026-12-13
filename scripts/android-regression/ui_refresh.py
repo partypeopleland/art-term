@@ -93,16 +93,20 @@ class Refresh:
         self.settings()
         self.settings()
         require(a.has('.global-settings-page') and self.visible('.workspace-header'), 'gear toggled settings closed or lost header')
-        require(a.has('.new-connection-settings [data-testid=runtime-host-form]'), 'embedded new connection form absent')
+        require(a.has('[data-testid=runtime-create]'), 'unified connection create button absent')
+        require(not a.has('[data-testid=runtime-host-form]'), 'connection form unexpectedly open before tapping create')
+        a.tap('runtime-create')
+        wait(lambda: a.has('[data-testid=runtime-host-form]'))
+        a.tap('connection-type-host')
         a.set('name', 'Android UI refresh')
         a.set('base-url', self.fixture.origin)
         a.set('credential', self.fixture.credential)
-        a.click_text('儲存', '[data-testid=runtime-host-form] button')
-        wait(lambda: len(a.profiles()) == 1)
+        a.click('[data-testid=runtime-host-form] button[type=submit]')
+        wait(lambda: len(a.profiles()) == 1 and not a.has('[data-testid=runtime-host-form]'))
         self.profile = a.profiles()[0]
         raw = self.device.store()
         doc = tomllib.loads(raw.decode('utf-8-sig'))
-        require(doc['schema_version'] == 5 and doc['connections'][0]['credential_ciphertext'], 'Keystore protected profile missing')
+        require(doc['schema_version'] in (5, 6) and doc['connections'][0]['credential_ciphertext'], 'Keystore protected profile missing')
         require(self.fixture.credential.encode() not in raw, 'plaintext credential persisted')
         self.page('Main')
         wait(lambda: a.has(f'[data-testid="runtime-{self.profile["id"]}"]'))
@@ -111,7 +115,7 @@ class Refresh:
         require(a.evaluate('window.__uiRefresh.commands.includes("gui_runtime_sessions")'), 'inline Shell list never reached native adapter')
         a.close(); self.device.stop(); a = self.launch()
         require(a.profiles() == [self.profile], 'Keystore profile changed after process restart')
-        return {'embeddedForm': True, 'gearDoesNotToggle': True, 'schema5KeystoreRestart': True, 'readonlyShellListing': True}
+        return {'unifiedCreateForm': True, 'gearDoesNotToggle': True, 'schemaKeystoreRestart': True, 'readonlyShellListing': True}
 
     def create(self):
         a = self.app
@@ -145,7 +149,8 @@ class Refresh:
         async def output():
             await self.fixture.output(self.fixture.sessions[self.work], ''.join(f'UI refresh history row {index:03d}\r\n' for index in range(140)).encode())
         self.fixture.call(output())
-        wait(lambda: a.evaluate('window.__scrollTest.records.length >= 100'), 30)
+        self.wait_stage = 'native reader receives latest fixture row'
+        wait(lambda: a.evaluate('window.__scrollTest.records.some(row => row.text === "UI refresh history row 139")'), 30)
         baseline = a.evaluate('window.__uiRefresh.events.length')
         bounds = self.device.webview_bounds()
         rect = a.evaluate('(()=>{const r=document.querySelector(".t-area").getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,vw:innerWidth}})()')
@@ -154,6 +159,7 @@ class Refresh:
         top = bounds[1]+round((rect['y']+rect['h']*.25)*scale)
         bottom = bounds[1]+round((rect['y']+rect['h']*.75)*scale)
         self.device.call('shell', 'input', 'swipe', x, top, x, bottom, 450)
+        self.wait_stage = 'native drag emits viewport event'
         wait(lambda: a.evaluate(f'window.__uiRefresh.events.slice({baseline}).some(e=>e.kind==="viewport")'), 20)
         events = a.evaluate(f'window.__uiRefresh.events.slice({baseline})')
         require(any(event.get('kind') == 'reading' for event in events), 'vertical drag did not enter native reading')
@@ -237,12 +243,21 @@ class Refresh:
     def secrets_and_saf(self):
         a = self.app
         self.settings()
+        a.tap('runtime-create')
+        wait(lambda: a.has('[data-testid=runtime-host-form]'))
         a.set('name', 'Unsaved secret form')
         a.set('credential', 'fictional-unsent-secret')
         self.device.key('KEYCODE_HOME'); time.sleep(.5); self.device.start()
         wait(lambda: not a.has('.global-settings-page'))
         self.settings()
-        require(a.evaluate('document.querySelector("[data-testid=credential]").value') == '', 'background retained credential input')
+        if a.has('[data-testid=credential]'):
+            require(a.evaluate('document.querySelector("[data-testid=credential]").value') == '', 'background retained credential input')
+        else:
+            a.tap('runtime-create')
+            wait(lambda: a.has('[data-testid=runtime-host-form]'))
+            require(a.evaluate('document.querySelector("[data-testid=credential]").value') == '', 'background retained credential input')
+            a.click_text('取消', '[data-testid=runtime-host-form] button')
+            wait(lambda: not a.has('[data-testid=runtime-host-form]'))
         a.click_text('匯入連線', '.transfer-setting-actions button')
         a.tap('transfer-pick')
         self.device.documents()

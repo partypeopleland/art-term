@@ -34,32 +34,53 @@ def safe_output(value):
     return raw.resolve()
 
 
-def add(app, fixture, name='Regression runtime'):
+def row_node(app, identity):
+    return app.wait(lambda: next((e for e in app.find('[data-connection-id="' + identity + '"]') if e.is_displayed()), None))
+
+
+def row_action(app, identity, action):
+    return row_node(app, identity).find_element(By.CSS_SELECTOR, '[data-action="' + action + '"]')
+
+
+def wait_toast(app, text):
+    app.wait(lambda: text in app.node('connection-toast').text)
+
+
+def add_connection(app, kind, name, url, token):
     app.manage()
+    app.node('runtime-create').click()
+    app.node('connection-type-' + kind).click()
     app.fill('name', name)
-    app.fill('base-url', fixture.origin)
-    app.fill('credential', fixture.credential)
+    app.fill('base-url', url)
+    app.fill('credential', token)
     app.click('儲存', '[data-testid=runtime-host-form] button')
-    app.wait(lambda: len(app.profiles()) == 1)
-    return app.profiles()[0]
+    wait_toast(app, '儲存成功')
+    app.wait(lambda: not app.find('[data-testid=runtime-host-form]'))
+    values = app.screens() if kind == 'screen' else app.profiles()
+    return next(v for v in values if v['name'] == name)
 
 
-def test_host(app):
-    app.click('測試', '[data-host-id] button')
-    app.wait(lambda: any('已通過管理認證' in e.text for e in app.find('[data-host-id] [role=status]')))
+def add(app, fixture, name='Regression runtime'):
+    return add_connection(app, 'host', name, fixture.origin, fixture.credential)
+
+
+def test_connection(app, identity):
+    row_action(app, identity, 'test').click()
+    wait_toast(app, '連線測試成功')
 
 
 def crud(app, fixture, config):
     app.launch(config)
     require(app.profiles() == [] and not config.exists(), 'missing TOML must remain absent and empty')
     profile = add(app, fixture)
-    test_host(app)
+    test_connection(app, profile['id'])
     require(fixture.credential not in config.read_text(), 'credential leaked to TOML')
-    app.click('編輯', '[data-host-id] button')
+    row_action(app, profile['id'], 'edit').click()
     app.fill('name', 'Renamed Agent')
-    Select(app.node('runtime-host-category')).select_by_value('agent')
+    app.node('connection-type-agent').click()
     require(app.node('credential').get_attribute('value') == '', 'edit must not read credential back')
     app.click('儲存', '[data-testid=runtime-host-form] button')
+    wait_toast(app, '儲存成功')
     app.wait(lambda: app.profiles()[0]['revision'] == profile['revision'] + 1)
     renamed = app.profiles()[0]
     require(renamed['id'] == profile['id'] and renamed['category'] == 'agent', 'edit identity/category mismatch')
@@ -69,8 +90,8 @@ def crud(app, fixture, config):
     app.launch(config)
     require(app.profiles() == [renamed], 'restart changed saved profile')
     app.manage()
-    test_host(app)
-    app.click('刪除', '[data-host-id] button')
+    test_connection(app, renamed['id'])
+    row_action(app, renamed['id'], 'delete').click()
     app.node('confirm-delete').click()
     app.wait(lambda: app.profiles() == [])
     app.close()
@@ -174,8 +195,9 @@ def terminal(app, fixture):
     app.wait(lambda: app.contains(work_a, 'UNICODE_繁體測試'))
     app.wait(lambda: app.driver.execute_script('return window.__reg.acks>0;'))
     require(app.driver.execute_script("return [...document.querySelectorAll('.xterm-rows')].some(e=>e.textContent.includes('UNICODE_繁體測試'))"), 'Unicode not rendered by real xterm')
-    app.node('launch-coding-cli').click()
-    app.wait(lambda: "'fixture-cli' '--literal' 'a b'\r" in fixture.snapshot()['sessions'][work_a]['input'])
+    require(not app.find('[data-testid=launch-coding-cli]'), 'deprecated launch-coding-cli button remains')
+    app.terminal("fixture-cli --literal 'a b'" + Keys.ENTER)
+    app.wait(lambda: "fixture-cli --literal 'a b'\r" in fixture.snapshot()['sessions'][work_a]['input'])
     work_b = create_shell(app, fixture, profile)
     app.terminal('SECOND_TAB' + Keys.ENTER)
     app.wait(lambda: app.contains(work_b, 'SECOND_TAB'))
@@ -221,15 +243,8 @@ def terminal(app, fixture):
 
 
 def preview(app, fixture, config, screens):
-    app.settings()
     for upstream in screens:
-        app.fill('screen-name', 'Screen ' + upstream.name)
-        app.fill('screen-url', upstream.url)
-        app.fill('screen-token', upstream.token)
-        app.click('儲存 Screen', '[data-testid=screen-form] button')
-        app.wait(lambda: any(d['name'] == 'Screen ' + upstream.name for d in app.screens()))
-        app.wait(lambda: app.node('screen-name').is_enabled())
-        require(app.node('screen-token').get_attribute('value') == '', 'saved Screen token retained')
+        add_connection(app, 'screen', 'Screen ' + upstream.name, upstream.url, upstream.token)
     saved = app.screens()
     require(len(saved) == 2 and not any(u.events for u in screens), 'Screen catalog contacted upstream')
     raw = config.read_text(encoding='utf-8-sig')
@@ -239,17 +254,16 @@ def preview(app, fixture, config, screens):
     # Real restart reads persisted DPAPI Screen tokens.
     app.close(); app.launch(config)
     require(app.screens() == saved, 'Screen metadata changed across restart')
-    app.settings()
+    app.manage()
     first = saved[0]
-    row = '[data-testid="saved-screen-' + first['id'] + '"]'
-    app.click('編輯', row + ' button')
-    require(app.node('screen-token').get_attribute('value') == '', 'edit read back Screen token')
-    app.fill('screen-name', first['name'] + ' edited')
-    app.click('儲存 Screen', '[data-testid=screen-form] button')
+    row_action(app, first['id'], 'edit').click()
+    require(app.node('credential').get_attribute('value') == '', 'edit read back Screen token')
+    app.fill('name', first['name'] + ' edited')
+    app.click('儲存', '[data-testid=runtime-host-form] button')
+    wait_toast(app, '儲存成功')
     app.wait(lambda: next(d for d in app.screens() if d['id'] == first['id'])['revision'] == first['revision'] + 1)
-    app.wait(lambda: app.node('screen-name').is_enabled())
-    app.click('測試', row + ' button')
-    app.wait(lambda: any('Screen 連線測試通過' in e.text for e in app.find('[data-testid=screen-settings] [role=status]')))
+    app.wait(lambda: not app.find('[data-testid=runtime-host-form]'))
+    test_connection(app, first['id'])
     profile = app.profiles()[0]
     work_a = create_shell(app, fixture, profile)
     work_b = create_shell(app, fixture, profile)
@@ -298,9 +312,10 @@ def preview(app, fixture, config, screens):
     fixture.finish(work_b)
     app.wait(lambda: not any(e.text == label(work_b) for e in app.find('.tab .name')))
     require(any(e.text == label(work_a) for e in app.find('.tab .name')), 'exit closed unrelated tab')
-    app.settings()
+    app.manage()
     for desktop in app.screens():
-        app.click('刪除', '[data-testid="saved-screen-' + desktop['id'] + '"] button')
+        row_action(app, desktop['id'], 'delete').click()
+        app.node('confirm-delete').click()
         app.wait(lambda: all(d['id'] != desktop['id'] for d in app.screens()))
     app.close(); app.launch(config)
     require(app.screens() == [] and len(app.profiles()) == 1, 'Screen delete/restart lost Host or restored Screen')
@@ -321,7 +336,8 @@ def transfer(app, fixture, config, destination, exported):
     password = secrets.token_urlsafe(24)
     app.manage()
     app.node('runtime-export').click()
-    app.wait(lambda: app.find('.runtime-transfer fieldset input[type=checkbox]'))[0].click()
+    host = app.profiles()[0]
+    app.wait(lambda: app.find('.runtime-transfer input[value="host:' + host['id'] + '"]'))[0].click()
     app.fill('transfer-password', password)
     app.fill('transfer-confirm', password)
     app.picker(lambda: app.click('選擇位置並儲存', '.runtime-transfer button'), exported)
@@ -342,7 +358,7 @@ def transfer(app, fixture, config, destination, exported):
     original = tomllib.loads(config.read_text(encoding='utf-8-sig'))['connections'][0]
     require(restored['id'] != original['id'] and restored['credentialPresent'], 'import did not create local credential identity')
     app.click('返回管理', '.runtime-transfer button')
-    test_host(app)
+    test_connection(app, restored['id'])
     app.node('runtime-import').click()
     before = destination.read_bytes()
     import_file(app, exported, password)
@@ -355,7 +371,7 @@ def transfer(app, fixture, config, destination, exported):
     app.close()
     app.launch(destination)
     app.manage()
-    test_host(app)
+    test_connection(app, restored['id'])
     require(app.profiles()[0]['id'] == restored['id'], 'updated import identity did not persist')
     app.close()
     password = ''
@@ -367,13 +383,7 @@ def screen_transfer(app, fixture, source, run, upstream):
     password = secrets.token_urlsafe(24)
     screen_file, mixed_file = run / 'screen-only.json', run / 'mixed-connections.json'
     app.launch(source)
-    app.settings()
-    app.fill('screen-name', 'Portable Screen')
-    app.fill('screen-url', upstream.url)
-    app.fill('screen-token', upstream.token)
-    app.click('儲存 Screen', '[data-testid=screen-form] button')
-    app.wait(lambda: len(app.screens()) == 1)
-    original_screen = app.screens()[0]
+    original_screen = add_connection(app, 'screen', 'Portable Screen', upstream.url, upstream.token)
     for mixed, path in [(False, screen_file), (True, mixed_file)]:
         app.manage()
         app.node('runtime-export').click()
@@ -400,11 +410,9 @@ def screen_transfer(app, fixture, source, run, upstream):
     raw = destination.read_text(encoding='utf-8-sig')
     document = tomllib.loads(raw)
     require(document['schema_version'] == 6 and document['desktops'][0]['token_ciphertext'] and upstream.token not in raw, 'Screen DPAPI destination persistence missing')
-    app.close(); app.launch(destination); app.settings()
+    app.close(); app.launch(destination); app.manage()
     require(app.screens() == [restored] and len(app.profiles()) == 1, 'mixed restart lost saved catalog')
-    row = '[data-testid="saved-screen-' + restored['id'] + '"]'
-    app.click('測試', row + ' button')
-    app.wait(lambda: any('Screen 連線測試通過' in e.text for e in app.find('[data-testid=screen-settings] [role=status]')))
+    test_connection(app, restored['id'])
     app.manage(); app.node('runtime-import').click()
     import_file(app, mixed_file, password)
     choices = app.wait(lambda: app.find('.preview-list input[type=checkbox]'))

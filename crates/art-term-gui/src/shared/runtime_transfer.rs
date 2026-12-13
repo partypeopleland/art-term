@@ -670,4 +670,24 @@ mod tests {
             assert!(!json.contains("fictional"));
         }
     }
+
+    #[tokio::test]
+    async fn wrong_token_stale_phase_and_duplicate_take_are_rejected() {
+        let state = Arc::new(RuntimeTransfer::default());
+        let (g, lease) = state.begin("main").unwrap_or_else(|_| panic!("begin"));
+        state.install("main", g, pending()).unwrap();
+        drop(lease);
+        assert!(state.take("main", "wrong-token", false).is_err());
+        let (_g, owner, lease) = state
+            .take("main", "opaque", false)
+            .unwrap_or_else(|_| panic!("take"));
+        assert!(state.take("main", "opaque", false).is_err());
+        drop(owner);
+        drop(lease);
+
+        let (g2, lease2) = state.begin("main").unwrap_or_else(|_| panic!("begin"));
+        state.cancel("main");
+        assert!(state.phase("main", g2, Phase::Picker).is_err());
+        drop(lease2);
+    }
 }

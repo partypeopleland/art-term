@@ -57,7 +57,7 @@ describe('mobile shared runtime settings and Shell routing', () => {
         wrapper.get(selector).element.dispatchEvent(event)
         await nextTick()
       }
-      await new Promise(resolve => setTimeout(resolve, 220)); await flush()
+      await new Promise(resolve => setTimeout(resolve, 320)); await flush()
     }
     await swipe('.home-surface', 100, 300)
     expect(wrapper.get('.software-home-page').isVisible()).toBe(true)
@@ -72,9 +72,9 @@ describe('mobile shared runtime settings and Shell routing', () => {
     expect(wrapper.get('.workspace-progress-indicator').attributes('style')).toContain('translateX(300%)')
     await swipe('.global-settings-page', 100, 300)
     expect(wrapper.get('#terminal-panel').isVisible()).toBe(true)
-    await new Promise(resolve => setTimeout(resolve, 200))
+    await new Promise(resolve => setTimeout(resolve, 260))
     await wrapper.get('.fixed-brand').trigger('click')
-    await new Promise(resolve => setTimeout(resolve, 220)); await flush()
+    await new Promise(resolve => setTimeout(resolve, 320)); await flush()
     expect(wrapper.get('.software-home-page').isVisible()).toBe(true)
     expect(wrapper.get('.workspace-progress-indicator').attributes('style')).toContain('translateX(0%)')
   })

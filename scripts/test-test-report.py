@@ -13,6 +13,90 @@ spec.loader.exec_module(report)
 
 
 class ReportTests(unittest.TestCase):
+    def test_report_requires_a_successful_recovery_step(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                path = target / 'result.json'
+                steps = [{'name': 'build', 'exitCode': 1, 'recoveredBy': 'assemble'}]
+                path.write_text(json.dumps({'passed': True, 'steps': steps}))
+                result = f'Result: {path}'
+                rows, error = report.read_native_result('apk', result)
+                self.assertEqual(error, '')
+                self.assertEqual([item['status'] for item in rows], ['FAIL'])
+                steps.append({'name': 'assemble', 'exitCode': 0})
+                path.write_text(json.dumps({'passed': True, 'steps': steps}))
+                rows, error = report.read_native_result('apk', result)
+                self.assertEqual(error, '')
+                self.assertEqual([item['status'] for item in rows], ['PASS', 'PASS'])
+            finally:
+                report.ROOT = original
+
+    def test_native_cases_cannot_pass_on_missing_or_invalid_evidence(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                path = target / 'result.json'
+                log = json.dumps({'result': str(path)})
+                examples = (
+                    {'passed': True},
+                    {'scenarios': []},
+                    {'scenarios': {'case': {'passed': 'false'}}},
+                    {'scenarios': {'case': {'passed': True, 'checks': [{'name': 'missing flag'}]}}},
+                    {'scenarios': {'case': {'passed': True, 'checks': 1}}},
+                )
+                for data in examples:
+                    with self.subTest(data=data):
+                        path.write_text(json.dumps(data))
+                        self.assertIn('FAIL', [item['status'] for item in report.nested_native_rows(log)])
+            finally:
+                report.ROOT = original
+
+    def test_conflicting_status_and_observations_keep_native_report_incomplete(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                path = target / 'result.json'
+                path.write_text(json.dumps({'passed': False, 'scenarios': {
+                    'blocked': {'passed': True, 'status': 'BLOCKED', 'checks': ['child']},
+                    'unrun': {'passed': True, 'status': 'NOT_RUN', 'checks': {'flag': True}},
+                    'observed': {'passed': True, 'checks': {
+                        'failure text': 'ERROR: timeout', 'explicit fail': 'FAIL',
+                        'skipped check': 'skipped', 'version': '1.2.3',
+                    }},
+                    'structured': {'passed': True, 'checks': [
+                        {'name': 'skipped record', 'status': 'NOT_RUN'},
+                        {'name': 'failed record', 'passed': True, 'result': 'FAIL'},
+                    ]},
+                }}))
+                rows = report.nested_native_rows(json.dumps({'result': str(path)}))
+                self.assertEqual({r['name']: r['status'] for r in rows}, {
+                    'blocked': 'FAIL', 'child': 'FAIL', 'unrun': 'NOT_RUN', 'flag': 'NOT_RUN',
+                    'observed': 'PASS', 'failure text': 'FAIL', 'explicit fail': 'FAIL',
+                    'skipped check': 'NOT_RUN', 'version': 'PASS', 'structured': 'PASS',
+                    'skipped record': 'NOT_RUN', 'failed record': 'FAIL',
+                })
+                path.write_text(json.dumps({'passed': False, 'scenarios': {'verified': {'passed': True}}}))
+                rows = report.nested_native_rows(json.dumps({'result': str(path)}))
+                self.assertEqual([r['status'] for r in rows], ['PASS', 'FAIL'])
+                path.write_text(json.dumps({'passed': True, 'cleanup': True, 'cases': {
+                    'L-01': {'passed': True, 'status': 'BLOCKED'},
+                }}))
+                rows, error = report.read_native_result('host', json.dumps({'result': str(path)}))
+                self.assertEqual(error, '')
+                self.assertEqual([r['status'] for r in rows], ['FAIL'])
+            finally:
+                report.ROOT = original
+
     def test_vitest_rows_only_actual_cases(self):
         output = ' ✓ tests/terminal.test.ts > terminal > accepts Unicode 7ms\n'
         output += ' × tests/terminal.test.ts > terminal > rejects stale 3ms\n'
@@ -107,6 +191,64 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]['status'], 'FAIL')
                 self.assertEqual(rows[0]['error'], 'ERROR: PTY unavailable')
+            finally:
+                report.ROOT = original
+
+    def test_dict_checks_mark_false_as_fail_and_not_run_as_not_run(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                result_path = target / 'result.json'
+                result_path.write_text(json.dumps({'scenarios': {
+                    'screens': {
+                        'passed': True,
+                        'checks': {
+                            'directMcp': True,
+                            'unexpectedFalse': False,
+                            'historyPanel': 'NOT_RUN: manual handoff',
+                            'latencyMs': 42.5,
+                        },
+                    },
+                }}), encoding='utf-8')
+                rows = report.nested_native_rows(json.dumps({'result': str(result_path)}))
+                by_name = {r['name']: r for r in rows}
+                self.assertEqual(by_name['directMcp']['status'], 'PASS')
+                self.assertEqual(by_name['unexpectedFalse']['status'], 'FAIL')
+                self.assertEqual(by_name['historyPanel']['status'], 'NOT_RUN')
+                self.assertEqual(by_name['latencyMs']['status'], 'PASS')
+            finally:
+                report.ROOT = original
+
+    def test_unknown_status_fails_closed_into_fail_count(self):
+        original = report.ROOT
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                report.ROOT = Path(directory)
+                target = report.ROOT / 'target'
+                target.mkdir()
+                result_path = target / 'result.json'
+                result_path.write_text(json.dumps({
+                    'passed': True,
+                    'cleanup': True,
+                    'cases': {
+                        'L-CUSTOM': {
+                            'passed': True,
+                            'checks': [{
+                                'script': 'custom.py',
+                                'passed': True,
+                                'tests': [{'module': 'm', 'name': 'blocked-case', 'status': 'BLOCKED'}],
+                            }],
+                        },
+                    },
+                }), encoding='utf-8')
+                rows, error = report.read_native_result('host', json.dumps({'result': str(result_path)}))
+                self.assertEqual(error, '')
+                blocked = next(r for r in rows if r['name'] == 'blocked-case')
+                self.assertEqual(blocked['status'], 'FAIL')
+                self.assertIn('BLOCKED', blocked['error'])
             finally:
                 report.ROOT = original
 
