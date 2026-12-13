@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import sys
 from urllib.parse import urlsplit
+from mcp_preview import preview_endpoints
 
 
 def configuration(b, path):
@@ -29,6 +30,10 @@ def configuration(b, path):
               not parsed.password and not parsed.fragment and not parsed.query and
               parsed.path == '/mcp' and len(url) <= 2048 and
               re.fullmatch(r'[A-Za-z0-9:/._\[\]-]+', url), 'Invalid desktop MCP URL')
+    try:
+        preview_endpoints(url)
+    except (ValueError, OSError):
+        raise b.Refusal('Desktop MCP requires HTTPS or an allowed local HTTP address') from None
     # Restrict to safe bearer characters and exclude expansion/newlines.
     b.require(re.fullmatch(r'[A-Za-z0-9._~+/-]{1,4096}=*', token) and len(token) <= 4096,
               'Invalid desktop MCP token encoding')
@@ -119,21 +124,16 @@ def loose(b, root, unit):
     b.require(isinstance(m, dict) and m.get('format') == b.OFFICIAL_FORMAT and
               type(m.get('uid')) is int and m.get('uid') == os.getuid(),
               'Desktop operations need the official format-4 bundle; migrate with --upgrade-runtime')
-    expected = {'openab-pty', 'config.toml', 'shell', 'service', 'credential', 'manifest.json',
+    expected = {'openab-pty', 'config.toml', 'shell', 'service', 'manifest.json',
                 'preview.py', 'mcp_preview.py'}
     b.require(expected <= names, 'Missing bundle artifact; inspect before changing desktop')
     extra = names - expected
-    b.require(extra <= {'desktop.env'}, 'Unexpected bundle artifact; inspect before changing desktop')
+    b.require(extra <= {'desktop.env', 'credential'}, 'Unexpected bundle artifact; inspect before changing desktop')
     for key, name in {**b.FILES, **b.LAUNCHER}.items():
         b.require(isinstance(m.get(key), str) and b.HEX.fullmatch(m[key]) and
                   b.digest(data[name]) == m[key], 'Managed digest mismatch: ' + name)
     b.require(data['service'] == b.private_read(unit, False), 'Managed unit bytes mismatch')
-    credential = data['credential'].strip()
-    b.require(re.fullmatch(b'[a-f0-9]{64}', credential) and
-              b.digest(credential) == m.get('credential_verifier', ''), 'Credential verifier mismatch')
-    matches = re.findall(rb'^admin_credential_hash\s*=\s*"(sha256:[a-f0-9]{64})"\s*$',
-                         data['config.toml'], re.M)
-    b.require(matches == [('sha256:' + m['credential_verifier']).encode()], 'Config verifier mismatch')
+    b.verify_enrollment(data, m)
     if 'desktop.env' in names and 'desktop_env' in m:
         b.require(isinstance(m['desktop_env'], str) and b.HEX.fullmatch(m['desktop_env']),
                   'Invalid desktop config digest')
@@ -168,7 +168,7 @@ class DesktopTransaction:
                   b.digest(old['openab-pty']) == v['previous_binary'] and
                   b.digest(new['openab-pty']) == v['candidate_binary'], 'Desktop journal artifact mismatch')
         for name in ('credential', 'config.toml', 'shell'):
-            b.require(old[name] == new[name], 'Desktop enrollment continuity mismatch: ' + name)
+            b.require(old.get(name) == new.get(name), 'Desktop enrollment continuity mismatch: ' + name)
         b.require(b.private_read(self.unit, False) in (old['service'], new['service']), 'Unknown external unit modification')
         return a, ad, ah
 

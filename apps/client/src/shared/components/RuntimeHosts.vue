@@ -21,6 +21,16 @@ const transferMode = ref<'import' | 'export' | null>(null)
 const hosts = ref<RuntimeHostDto[]>([]), screens = ref<InstanceDesktop[]>([])
 const editing = ref<Row | null>(null), deleting = ref<Row | null>(null)
 const name = ref(''), baseUrl = ref(''), credential = ref(''), displayName = ref('')
+const warnScreenHttp = computed(() => {
+  if (category.value !== 'screen') return false
+  try {
+    const { protocol, hostname } = new URL(baseUrl.value)
+    const loopback = ['localhost', 'localhost.', '[::1]'].includes(hostname) || /^127(?:\.\d{1,3}){3}$/.test(hostname)
+    return protocol === 'http:' && !loopback
+  } catch {
+    return false
+  }
+})
 const testPrefillApplied = ref(false), formTouched = ref(false), busy = ref(false), error = ref('')
 const credentialInput = ref<HTMLInputElement | null>(null)
 const toast = ref<{ message: string; error: boolean } | null>(null), drag = ref<Drag | null>(null)
@@ -228,6 +238,7 @@ onBeforeUnmount(() => { alive = false; clearPending(); dismissToast(); document.
           <fieldset class="type-options" :disabled="busy"><legend>連線類型</legend><label v-for="item in kinds" :key="item.kind"><input v-model="category" type="radio" name="connection-kind" :value="item.kind" :data-testid="`connection-type-${item.kind}`" :disabled="!!editing && (editing.kind === 'screen' ? item.kind !== 'screen' : item.kind === 'screen')" @change="changeKind"><ConnectionIcon :kind="item.kind" /><span>{{ item.title }}</span></label></fieldset>
           <label>名稱<input v-model="name" data-testid="name" :disabled="busy" maxlength="128" autocomplete="off" @input="formTouched = true" /></label>
           <label>網址<input v-model="baseUrl" data-testid="base-url" :disabled="busy" maxlength="2048" type="url" :placeholder="category === 'screen' ? 'https://screen.example.test/mcp' : 'https://runtime.example.test'" autocomplete="off" spellcheck="false" @input="formTouched = true" /></label>
+          <p v-if="warnScreenHttp" class="form-hint" data-testid="screen-http-notice" role="status">HTTP 未加密，CGNAT 位址也可能由其他網路使用。建議使用 HTTPS。</p>
           <label>Token<input ref="credentialInput" v-model="credential" data-testid="credential" :disabled="busy" type="password" maxlength="1024" autocomplete="new-password" autocapitalize="off" spellcheck="false" @input="formTouched = true" /></label>
           <p v-if="editing" class="form-hint">Token 留空保留原值；變更網址時須重新輸入。</p>
           <label v-if="category !== 'screen'">顯示名稱（選填）<input v-model="displayName" data-testid="display-name" :disabled="busy" autocomplete="off" placeholder="留空使用預設名稱" @input="formTouched = true" /><small>{{ [...displayName].length }} / 20 個字元</small></label>

@@ -17,6 +17,22 @@ function setup(items: InstanceDesktop[] = []) {
   return { wrapper, transport }
 }
 describe('Screen settings', () => {
+  it('warns when a remote Screen URL uses plain HTTP', async () => {
+    const { wrapper } = setup()
+    await flushPromises()
+    await wrapper.get('input[value=screen]').setValue(true)
+    const url = wrapper.get('[data-testid=base-url]')
+    const notice = () => wrapper.find('[data-testid=screen-http-notice]')
+    for (const remote of ['http://100.64.1.2/mcp', 'http://127.remote.test/mcp']) {
+      await url.setValue(remote)
+      expect(notice().text()).toContain('HTTP 未加密')
+    }
+    for (const localOrSecure of ['http://127.0.0.1/mcp', 'http://[::1]/mcp', screen.mcpUrl]) {
+      await url.setValue(localOrSecure)
+      expect(notice().exists()).toBe(false)
+    }
+  })
+
   it('lists only native metadata and clears masked token immediately on submission', async () => {
     const { wrapper, transport } = setup()
     const gate = deferred<InstanceDesktop>(); let submitted!: InstanceDesktopInput

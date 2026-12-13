@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -143,6 +144,22 @@ def durable_json(path, value):
         os.close(parent_fd)
 
 
+def config_verifier(config):
+    # The managed projection permits exactly one verifier declaration.
+    matches = re.findall(rb'^admin_credential_hash\s*=\s*"sha256:([a-f0-9]{64})"\s*$', config, re.M)
+    require(len(matches) == 1, 'Config verifier mismatch')
+    return matches[0].decode()
+
+
+def verify_enrollment(data, manifest):
+    verifier = config_verifier(data['config.toml'])
+    require(verifier == manifest.get('credential_verifier'), 'Config verifier mismatch')
+    if 'credential' in data:
+        credential = data['credential'].strip()
+        require(re.fullmatch(b'[a-f0-9]{64}', credential) and digest(credential) == verifier,
+                'Legacy credential verifier mismatch')
+
+
 def verify(root, unit):
     fd = directory(root)
     try:
@@ -155,7 +172,9 @@ def verify(root, unit):
     require(isinstance(m, dict), 'Manifest must be a JSON object')
     require(m.get('format') in (1, 2, 3, OFFICIAL_FORMAT) and type(m.get('format')) is int and
             type(m.get('uid')) is int and m.get('uid') == os.getuid(), 'Manifest owner/format mismatch')
-    expected = {'openab-pty', 'config.toml', 'shell', 'service', 'credential', 'manifest.json'}
+    expected = {'openab-pty', 'config.toml', 'shell', 'service', 'manifest.json'}
+    if 'credential' in names:
+        expected.add('credential')
     if m['format'] == 3:
         expected |= {'mcp_preview.py', 'desktop.env'}
     if m['format'] == OFFICIAL_FORMAT:
@@ -169,13 +188,7 @@ def verify(root, unit):
         require(digest(data[name]) == m[key], 'Managed digest mismatch: ' + name)
     if unit is not None:
         require(data['service'] == private_read(unit, False), 'Managed unit bytes mismatch')
-    credential = data['credential'].strip()
-    require(re.fullmatch(b'[a-f0-9]{64}', credential), 'Credential format mismatch')
-    require(digest(credential) == m['credential_verifier'], 'Credential verifier mismatch')
-    # This managed projection is deliberately limited; refuse duplicated keys.
-    matches = re.findall(rb'^admin_credential_hash\s*=\s*"(sha256:[a-f0-9]{64})"\s*$',
-                         data['config.toml'], re.M)
-    require(matches == [('sha256:' + m['credential_verifier']).encode()], 'Config verifier mismatch')
+    verify_enrollment(data, m)
     if m['format'] in (2, 3):
         require(m.get('upstream_pin') == PIN and m.get('compatibility_id') == COMPAT and
                 isinstance(m.get('production_patch_sha256'), str) and
@@ -272,7 +285,7 @@ def manifest(root):
     value = {'format': OFFICIAL_FORMAT, 'uid': os.getuid(), 'upstream_pin': PIN, 'provenance': p}
     for key, name in {**FILES, **LAUNCHER}.items():
         value[key] = digest(private_read(root / name))
-    value['credential_verifier'] = digest(private_read(root / 'credential').strip())
+    value['credential_verifier'] = config_verifier(private_read(root / 'config.toml'))
     if (root / DESKTOP).exists():
         value['desktop_env'] = digest(private_read(root / DESKTOP))
     durable_json(root / 'manifest.json', value)
@@ -401,12 +414,14 @@ class Platform:
     def reload(self):
         run(['systemctl', '--user', 'daemon-reload'], 10)
 
-    def ready(self, official):
-        credential = private_read(self.root / 'credential').strip().decode()
+    def ready(self, official, credential=None):
+        credential_path = self.root / 'credential'
+        if credential is None and credential_path.exists():
+            credential = private_read(credential_path).strip().decode()
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         url = 'http://127.0.0.1:18090/admin/sessions'
         deadline = time.monotonic() + 15
-        while True:
+        while credential:
             try:
                 request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + credential})
                 with opener.open(request, timeout=3) as response:
@@ -420,12 +435,18 @@ class Platform:
             except (OSError, urllib.error.HTTPError):
                 require(time.monotonic() < deadline, 'Runtime readiness timeout')
                 time.sleep(.2)
-        try:
-            opener.open(urllib.request.Request(url, headers={'Authorization': 'Bearer invalid-readiness-probe'}), timeout=3)
-        except urllib.error.HTTPError as error:
-            require(error.code == 401, 'Wrong credential response must be 401')
-        else:
-            raise Refusal('Wrong credential was accepted')
+        invalid = urllib.request.Request(url, headers={'Authorization': 'Bearer invalid-readiness-probe'})
+        while True:
+            try:
+                with opener.open(invalid, timeout=3):
+                    raise Refusal('Wrong credential was accepted')
+            except urllib.error.HTTPError as error:
+                require(error.code == 401, 'Wrong credential response must be 401')
+                return
+            except OSError:
+                require(time.monotonic() < deadline, 'Runtime readiness timeout')
+                time.sleep(.2)
+
 
 
 class Transaction:
@@ -442,6 +463,20 @@ class Transaction:
             require(not path.exists() and not path.is_symlink(),
                     'Upgrade intent exists; use the matching recovery flag. Journal: ' + str(path))
 
+    def migrate_credential(self):
+        self.pending()
+        _, current = verify(self.root, self.unit)
+        bundles = [(self.root, current)]
+        for name in ('.upgrade-backup', '.desktop-upgrade-backup'):
+            backup = self.parent / name
+            if backup.exists() or backup.is_symlink():
+                bundles.append((backup, verify(backup, None)[1]))
+        for bundle, data in bundles:
+            if 'credential' in data:
+                (bundle / 'credential').unlink()
+                sync_dir(bundle)
+        print('Legacy credential files removed. Existing service and client credential are unchanged.')
+
     def phase(self, value, name):
         value['phase'] = name
         durable_json(self.journal, value)
@@ -455,7 +490,15 @@ class Transaction:
                 'Unknown/corrupt interrupted bundle pair; manual recovery required')
         require({a['binary'], b['binary']} == {value['previous_binary'], value['candidate_binary']},
                 'Interrupted binary identities mismatch')
-        for name in ['credential', 'config.toml', 'shell', 'service']:
+        rotation = value.get('rotation') is True
+        if rotation:
+            require('credential' not in ad and 'credential' not in bd and
+                    ad['config.toml'].replace(a['credential_verifier'].encode(), b['credential_verifier'].encode(), 1)
+                    == bd['config.toml'], 'Interrupted rotation differs outside its verifier')
+        else:
+            for name in ('credential', 'config.toml'):
+                require(ad.get(name) == bd.get(name), 'Interrupted enrollment differs: ' + name)
+        for name in ('shell', 'service'):
             require(ad[name] == bd[name], 'Interrupted enrollment differs: ' + name)
         if DESKTOP in ad and DESKTOP in bd:
             require(ad[DESKTOP] == bd[DESKTOP], 'Interrupted desktop config differs')
@@ -467,6 +510,8 @@ class Transaction:
         self.platform.prerequisites()
         value = json_bytes(private_read(self.journal))
         require(isinstance(value, dict), 'Upgrade journal must be a JSON object')
+        if value.get('rotation') is True:
+            self.backup = self.parent / '.credential-rotation-backup'
         require(type(value.get('version')) is int and value.get('version') == 1 and
                 type(value.get('uid')) is int and value.get('uid') == os.getuid() and
                 value.get('root') == str(self.root) and value.get('unit') == str(self.unit) and
@@ -500,42 +545,68 @@ class Transaction:
         self.journal.unlink()
         sync_dir(self.parent)
         require(preserved, 'Old bundle restored; ingress changed/unproven. No Tailnet routes were modified; inspect manually')
+        if value.get('rotation') is True:
+            self.remove_rotation_backup()
+            print('Previous verifier and service state recovered. Terminated Shells cannot be restored.')
+            return
         print('Original complete bundle and service state recovered; sessions cannot be restored. Private backup retained: ' + str(self.backup))
 
-    def upgrade(self, supplied='', expected=''):
+    def upgrade(self, supplied='', expected='', credential_fd=None):
         self.pending()
         directory_fd = directory(self.parent)
         os.close(directory_fd)
         old, data = verify(self.root, self.unit)
-        if supplied:
-            supplied_bytes(supplied, expected)
-            candidate = expected
+        rotation = credential_fd is not None
+        if rotation:
+            require(old['format'] == OFFICIAL_FORMAT and 'credential' not in data,
+                    'Rotation requires the official bundle. Migrate the legacy credential first.')
+            self.backup = self.parent / '.credential-rotation-backup'
+            new_credential = secrets.token_hex(32)
         else:
-            candidate = official().BINARY_SHA256
-        if old['format'] == OFFICIAL_FORMAT and candidate == old['binary']:
-            check_binary(self.root / 'openab-pty', self.root / 'config.toml')
-            self.platform.prerequisites()
-            self.platform.snapshot(old)
-            print('Already at the pinned official runtime; no download or restart.')
-            return
+            if supplied:
+                supplied_bytes(supplied, expected)
+                candidate = expected
+            else:
+                candidate = official().BINARY_SHA256
+            if old['format'] == OFFICIAL_FORMAT and candidate == old['binary']:
+                check_binary(self.root / 'openab-pty', self.root / 'config.toml')
+                self.platform.prerequisites()
+                self.platform.snapshot(old)
+                print('Already at the pinned official runtime; no download or restart.')
+                return
         require(not self.backup.exists() and not self.backup.is_symlink(),
                 'Prior private backup remains; inspect and explicitly remove after acceptance: ' + str(self.backup))
         self.platform.prerequisites()
-        state = self.platform.snapshot(old)
+        state = self.platform.snapshot(old, False) if rotation else self.platform.snapshot(old)
         ingress = self.platform.ingress()
         probe_exchange(self.parent)
         self.backup.mkdir(mode=0o700)
         journal_written = False
         try:
-            carry = ['credential', 'config.toml', 'shell', 'service']
-            if DESKTOP in data:
-                carry.append(DESKTOP)
-            for name in carry:
-                (self.backup / name).write_bytes(data[name])
-                (self.backup / name).chmod(0o700 if name == 'shell' else 0o600)
-            build(self.backup, supplied, expected)
-            check_binary(self.backup / 'openab-pty', self.backup / 'config.toml')
-            manifest(self.backup)
+            if rotation:
+                verifier = digest(new_credential.encode())
+                config = data['config.toml'].replace(
+                    ('sha256:' + old['credential_verifier']).encode(),
+                    ('sha256:' + verifier).encode(), 1)
+                updated = dict(old, credential_verifier=verifier, config=digest(config))
+                for name, payload in {**data, 'config.toml': config}.items():
+                    if name != 'manifest.json':
+                        (self.backup / name).write_bytes(payload)
+                        (self.backup / name).chmod(0o700 if name in ('openab-pty', 'shell', *LAUNCHER.values()) else 0o600)
+                durable_json(self.backup / 'manifest.json', updated)
+                check_binary(self.backup / 'openab-pty', self.backup / 'config.toml')
+            else:
+                carry = ['config.toml', 'shell', 'service']
+                if 'credential' in data:
+                    carry.append('credential')
+                if DESKTOP in data:
+                    carry.append(DESKTOP)
+                for name in carry:
+                    (self.backup / name).write_bytes(data[name])
+                    (self.backup / name).chmod(0o700 if name == 'shell' else 0o600)
+                build(self.backup, supplied, expected)
+                check_binary(self.backup / 'openab-pty', self.backup / 'config.toml')
+                manifest(self.backup)
             new, nd = verify(self.backup, self.unit)
             for path in self.backup.iterdir():
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -552,9 +623,11 @@ class Transaction:
                      'backup': str(self.backup), 'previous_binary': old['binary'], 'candidate_binary': new['binary'],
                      'previous_manifest': digest(data['manifest.json']), 'candidate_manifest': digest(nd['manifest.json']),
                      'old_enabled': state['enabled'], 'old_active': state['active'], 'ingress': ingress}
+            if rotation:
+                value['rotation'] = True
             self.phase(value, 'PREPARED')
             journal_written = True
-            print('Explicit --upgrade-runtime acknowledged: all existing PTYs terminate before bundle exchange.', flush=True)
+            print('All existing Shells terminate before bundle exchange.', flush=True)
             # Immediate revalidation after durable intent, before any stop.
             require(verify(self.root, self.unit)[1] == data and self.platform.snapshot(old) == state,
                     'Pre-stop installation/service identity changed')
@@ -568,16 +641,26 @@ class Transaction:
             verify(self.root, self.unit)
             if state['active']:
                 self.platform.start()
-                self.platform.ready(True)
+                if rotation:
+                    self.platform.ready(True, new_credential)
+                else:
+                    self.platform.ready(True)
                 self.platform.snapshot(new, False)
             else:
                 require(not self.platform.snapshot(new)['active'], 'Inactive service unexpectedly started')
             require(self.platform.ingress() == ingress, 'Ingress preservation unproven; no Tailnet mutation performed')
+            if rotation:
+                with os.fdopen(os.dup(credential_fd), 'w', encoding='ascii') as output:
+                    output.write(new_credential + '\n')
             self.phase(value, 'VERIFIED')
             durable_json(self.parent / '.upgrade-last.json', value)
             self.journal.unlink()
             sync_dir(self.parent)
-            print('Official bundle installed; enrollment bytes and effective ingress preserved. Private rollback bundle: ' + str(self.backup))
+            journal_written = False
+            if rotation:
+                print('Credential rotated. Update clients that connect to this Host.')
+            else:
+                print('Official bundle installed; enrollment bytes and effective ingress preserved. Private rollback bundle: ' + str(self.backup))
         except BaseException:
             if journal_written:
                 try:
@@ -591,16 +674,27 @@ class Transaction:
                 sync_dir(self.parent)
             raise
 
+        if rotation:
+            self.remove_rotation_backup()
+
+    def remove_rotation_backup(self):
+        try:
+            shutil.rmtree(self.backup)
+            sync_dir(self.parent)
+        except OSError:
+            print('Remove the verifier-only rotation backup after inspection: ' + str(self.backup), file=sys.stderr)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['verify', 'build', 'manifest', 'upgrade', 'recover', 'pending',
-                                        'desktop-enable', 'desktop-recover', 'desktop-rollback', 'desktop-stage'])
+                                        'desktop-enable', 'desktop-recover', 'desktop-rollback', 'desktop-stage', 'migrate-credential', 'rotate-credential'])
     parser.add_argument('--root', type=Path, required=True)
     parser.add_argument('--unit', type=Path)
     parser.add_argument('--binary', default='')
     parser.add_argument('--sha256', default='')
     parser.add_argument('--desktop-config', type=Path)
+    parser.add_argument('--credential-fd', type=int)
     args = parser.parse_args()
     def interrupted(signum, frame):
         raise Refusal('Installer interrupted; durable journal governs recovery')
@@ -636,6 +730,11 @@ def main():
                     tx.rollback()
             elif args.action == 'verify':
                 verify(args.root, args.unit)
+            elif args.action == 'rotate-credential':
+                require(args.credential_fd is not None, 'Credential output fd required')
+                transaction.upgrade(credential_fd=args.credential_fd)
+            elif args.action == 'migrate-credential':
+                transaction.migrate_credential()
             elif args.action == 'pending':
                 transaction.pending()
             elif args.action == 'recover':

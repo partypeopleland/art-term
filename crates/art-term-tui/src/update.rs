@@ -1,6 +1,15 @@
 use art_term_core::release::{self, ReleaseClient, UpdateStatus};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use flate2::read::GzDecoder;
+use minisign_verify::{PublicKey, Signature};
 use serde::Deserialize;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+const CHECKSUM_SIGNATURE_NAME: &str = "SHA256SUMS.txt.sig";
+const TAURI_CONFIG: &str = include_str!("../../art-term-gui/tauri.conf.json");
+const MAX_TAR_BYTES: u64 = 512 * 1024 * 1024;
 
 fn linux_archive_name(version: &release::ReleaseVersion) -> String {
     format!("art-term-{version}-linux-x86_64.tar.gz")
@@ -15,6 +24,7 @@ fn required_assets(version: &release::ReleaseVersion) -> Vec<String> {
         linux_archive_name(version),
         linux_manifest_name(version),
         release::SHA256SUMS_NAME.to_string(),
+        CHECKSUM_SIGNATURE_NAME.to_string(),
     ]
 }
 
@@ -91,8 +101,20 @@ pub(crate) async fn install() -> Result<UpdateInstall, String> {
     let version = release.version.to_string();
     let archive_name = linux_archive_name(&release.version);
     let manifest_name = linux_manifest_name(&release.version);
+    let signature = client
+        .release_metadata(&release, CHECKSUM_SIGNATURE_NAME)
+        .await
+        .map_err(|error| error.to_string())?;
+    let config: serde_json::Value = serde_json::from_str(TAURI_CONFIG)
+        .map_err(|error| format!("invalid embedded updater config: {error}"))?;
+    let key = config["plugins"]["updater"]["pubkey"]
+        .as_str()
+        .ok_or("missing embedded updater public key")?;
     let sums = client
-        .sha256_sums(&release)
+        .verified_sha256_sums(&release, |payload| {
+            verify_checksums(payload, key, &signature, &version)
+                .map_err(release::ReleaseError::Decode)
+        })
         .await
         .map_err(|error| error.to_string())?;
     let archive = release
@@ -125,24 +147,15 @@ pub(crate) async fn install() -> Result<UpdateInstall, String> {
     if manifest.version != version || manifest.archive != archive_name {
         return Err("linux manifest does not match the selected release".to_string());
     }
-    let extract = staging.path().join("extract");
-    std::fs::create_dir_all(&extract).map_err(|error| error.to_string())?;
-    let extracted = tokio::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&extract)
-        .status()
-        .await
-        .map_err(|error| format!("無法執行 tar：{error}"))?;
-    if !extracted.success() {
-        return Err(format!("tar 解壓失敗：{extracted}"));
-    }
-    let bundle = extract.join(format!("art-term-{version}-linux-x86_64"));
-    let new_binary = bundle.join("art-term");
-    if !new_binary.is_file() {
-        return Err("更新封裝內找不到 art-term 執行檔。".to_string());
-    }
+    let new_binary = staging.path().join("art-term");
+    let archive_entry = format!("art-term-{version}-linux-x86_64/art-term");
+    let destination = new_binary.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_binary(&archive_path, &archive_entry, &destination)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("無法讀取更新封裝：{error}"))?;
     let actual = release::sha256_file(&new_binary)
         .await
         .map_err(|error| error.to_string())?;
@@ -154,6 +167,72 @@ pub(crate) async fn install() -> Result<UpdateInstall, String> {
         *guard = Some(version);
     }
     Ok(install)
+}
+
+fn verify_checksums(
+    payload: &[u8],
+    key: &str,
+    signature: &[u8],
+    version: &str,
+) -> Result<(), String> {
+    let decode = |value: &[u8]| -> Result<String, String> {
+        let encoded = std::str::from_utf8(value).map_err(|error| error.to_string())?;
+        let decoded = STANDARD
+            .decode(encoded.trim())
+            .map_err(|error| error.to_string())?;
+        String::from_utf8(decoded).map_err(|error| error.to_string())
+    };
+    let key = PublicKey::decode(&decode(key.as_bytes())?).map_err(|error| error.to_string())?;
+    let signature = Signature::decode(&decode(signature)?).map_err(|error| error.to_string())?;
+    key.verify(payload, &signature, true)
+        .map_err(|error| format!("checksum signature verification failed: {error}"))?;
+    let mut versions = signature
+        .trusted_comment()
+        .split('\t')
+        .filter_map(|item| item.strip_prefix("version:"));
+    if versions.next() != Some(version) || versions.next().is_some() {
+        return Err("checksum signature does not match the selected release version".to_string());
+    }
+    Ok(())
+}
+
+fn extract_binary(archive: &Path, expected_entry: &str, destination: &Path) -> io::Result<()> {
+    let gzip = GzDecoder::new(File::open(archive)?);
+    let mut archive = tar::Archive::new(gzip.take(MAX_TAR_BYTES));
+    let mut found = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.path_bytes().as_ref() != expected_entry.as_bytes() {
+            continue;
+        }
+        if found || !entry.header().entry_type().is_file() || entry.size() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid art-term binary entry",
+            ));
+        }
+        let size = entry.size();
+        let mut binary = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        if io::copy(&mut entry, &mut binary)? != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete art-term binary entry",
+            ));
+        }
+        binary.sync_all()?;
+        found = true;
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing art-term binary entry",
+        ))
+    }
 }
 
 async fn replace_binary(
@@ -196,4 +275,62 @@ async fn replace_binary(
         version: version.to_string(),
         backup,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    #[test]
+    fn update_requires_a_signed_checksum_list() {
+        let version = release::ReleaseVersion::parse("0.1.41").unwrap();
+        assert!(required_assets(&version).contains(&"SHA256SUMS.txt.sig".to_string()));
+    }
+
+    #[test]
+    fn checksum_signature_binds_content_and_version() {
+        // Public fixture created with Tauri's signer for the payload "test".
+        let key = STANDARD.encode(concat!(
+            "untrusted comment: minisign public key: A49EF4746FA6E6D7\n",
+            "RWTX5qZvdPSepDGWg2bz8n6ArQnBMwgQK1geVosorcbLzcunD+KJ+cYe",
+        ));
+        let signature = STANDARD.encode(concat!(
+            "untrusted comment: signature from tauri secret key\n",
+            "RUTX5qZvdPSepPF2zsjvP/L/TQtBLRnWRvaq+4omK1UEugtQp/USrGiI1v762sDy3id3aor7bRC9ETyeot6lMHHrWoZ5hjUM1Qc=\n",
+            "trusted comment: timestamp:1791649051\tfile:payload\tversion:2.0.0\n",
+            "DDq2CLOEl5cQmC2eJRHlnZPVViOZsu1CjpPKQoei4A/XBfkDqGO0B+QMrcrHgEQ5qV3mne75tdFWhJpqUXh9AA==",
+        ));
+        assert!(verify_checksums(b"test", &key, signature.as_bytes(), "2.0.0").is_ok());
+        assert!(verify_checksums(b"tampered", &key, signature.as_bytes(), "2.0.0").is_err());
+        assert!(verify_checksums(b"test", &key, signature.as_bytes(), "3.0.0").is_err());
+        assert!(verify_checksums(b"test", &key, b"", "2.0.0").is_err());
+    }
+
+    #[test]
+    fn update_archive_writes_only_the_selected_regular_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let tar_path = root.path().join("update.tar.gz");
+        let output = root.path().join("candidate");
+        let path = "art-term-0.1.41-linux-x86_64/art-term";
+        let gzip = GzEncoder::new(File::create(&tar_path).unwrap(), Compression::default());
+        let mut archive = tar::Builder::new(gzip);
+        for (name, body) in [("README", b"info".as_slice()), (path, b"binary".as_slice())] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o755);
+            header.set_size(body.len() as u64);
+            archive.append_data(&mut header, name, body).unwrap();
+        }
+        archive.into_inner().unwrap().finish().unwrap();
+        extract_binary(&tar_path, path, &output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"binary");
+        assert!(!root.path().join("README").exists());
+        assert!(extract_binary(&tar_path, path, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"binary");
+        assert_eq!(
+            extract_binary(&tar_path, "missing", &root.path().join("other"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }
