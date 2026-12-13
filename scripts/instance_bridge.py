@@ -474,20 +474,42 @@ def broker_request(binding, body, path=None, expected_peer=None):
         return receive(client)
 
 
+def from_shell(peer, supervisor):
+    deadline = time.monotonic() + 1
+    ancestry = {}
+    for _ in range(64):
+        require(time.monotonic() < deadline and peer not in ancestry)
+        identity = process_identity(peer)
+        ancestry[peer] = identity
+        parent = identity[0]
+        if parent == supervisor:
+            require(all(process_identity(pid) == expected for pid, expected in ancestry.items()))
+            return True
+        if peer == supervisor or parent <= 1 or (Path('/proc') / str(parent)).stat().st_uid != os.getuid():
+            require(all(process_identity(pid) == expected for pid, expected in ancestry.items()))
+            return False
+        peer = parent
+    raise ValueError(ERROR)
+
+
 def serve(binding, broker, shell=False):
     slots = threading.BoundedSemaphore(8)
+    supervisor = os.getpid()
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
             if not slots.acquire(blocking=False):
                 return
             try:
                 self.request.settimeout(75)
-                require(struct.unpack('3i', self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == os.getuid())
+                peer, uid, _ = struct.unpack('3i', self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                require(uid == os.getuid())
                 body = receive(self.request, 65536)
                 if body.get('op') == 'rpc':
                     require(shell)
                     result = broker.rpc(body['request'])
                 else:
+                    if shell and body.get('op') in ('configure', 'clear', 'clear_stale'):
+                        require(not from_shell(peer, supervisor))
                     require(len(json.dumps(body).encode()) <= 16384)
                     result = broker.configure(body)
                 send(self.request, result)

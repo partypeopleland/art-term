@@ -14,10 +14,10 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import shutil
 import signal
 import socket
-import stat
 import struct
 import subprocess
 import sys
@@ -165,11 +165,11 @@ class InstallerTests(unittest.TestCase):
             time.sleep(.25)
         self.assertTrue(port_free(), f"fixture runtime kept port {PORT} occupied")
 
-    def run_installer(self, *args, success=True, env=None, timeout=50):
+    def run_installer(self, *args, success=True, env=None, timeout=50, pass_fds=()):
         cmd = ["bash", str(INSTALLER), *args]
         result = subprocess.run(cmd, env=env or self.env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=timeout)
+                                text=True, timeout=timeout, pass_fds=pass_fds)
         self.assertEqual(result.returncode == 0, success,
                          f"exit={result.returncode}; stdout={self.redact(result.stdout)}; stderr={self.redact(result.stderr)}")
         secret_file = self.root / "credential"
@@ -180,14 +180,26 @@ class InstallerTests(unittest.TestCase):
         return result
 
     def redact(self, data):
-        secret_file = self.root / "credential"
-        if secret_file.exists():
-            data = data.replace(secret_file.read_text().strip(), "[REDACTED]")
+        data = re.sub(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])', '[REDACTED]', data)
         return data[-1500:]
 
     def install(self, *args, success=True):
-        return self.run_installer("--binary", str(self.binary), "--sha256", self.binary_hash,
-                                  *args, success=success)
+        with tempfile.TemporaryFile(dir=self.home) as credential:
+            result = self.run_installer("--binary", str(self.binary), "--sha256", self.binary_hash,
+                                        "--credential-fd", str(credential.fileno()), *args,
+                                        success=success, pass_fds=(credential.fileno(),))
+            credential.seek(0)
+            self.credential = credential.read().decode().strip()
+        if success:
+            self.assertRegex(self.credential, r'^[a-f0-9]{64}$')
+            self.assertTrue(self.credential not in result.stdout + result.stderr, 'Credential appeared in installer output')
+            self.assertFalse((self.root / "credential").exists())
+        return result
+
+    def legacy_credential(self):
+        path = self.root / "credential"
+        path.write_text(self.credential + "\n")
+        path.chmod(0o600)
 
     def request(self, path, token, method="GET", body=None, timeout=5):
         payload = json.dumps(body).encode() if body is not None else None
@@ -199,15 +211,34 @@ class InstallerTests(unittest.TestCase):
         except urllib.error.HTTPError as error:
             return error.code, error.read()
 
+    def test_noninteractive_install_requires_credential_delivery(self):
+        result = self.run_installer("--binary", str(self.binary), "--sha256",
+                                    self.binary_hash, success=False)
+        self.assertIn("--credential-fd", result.stderr)
+        self.assertFalse(self.root.exists())
+        self.assertFalse((self.state / "pid").exists())
+
+    def test_migrate_old_credential_without_restarting(self):
+        self.install()
+        self.legacy_credential()
+        credential = self.credential
+        pid = (self.state / "pid").read_bytes()
+        self.run_installer("--migrate-credential")
+        self.assertFalse((self.root / "credential").exists())
+        self.assertEqual((self.state / "pid").read_bytes(), pid)
+        self.assertEqual(self.request("/admin/sessions", credential)[0], 200)
+        self.run_installer("--migrate-credential")
+        self.run_installer("--show-info")
+
     def test_existing_install_can_enable_linger_without_rotation(self):
         self.install()
-        credential = (self.root / "credential").read_bytes()
+        config = (self.root / "config.toml").read_bytes()
         pid = (self.state / "pid").read_bytes()
         (self.state / "linger-off").touch()
         self.run_installer("--enable-linger")
         self.assertTrue((self.state / "linger-enabled").exists())
         self.assertFalse((self.state / "linger-off").exists())
-        self.assertEqual((self.root / "credential").read_bytes(), credential)
+        self.assertEqual((self.root / "config.toml").read_bytes(), config)
         self.assertEqual((self.state / "pid").read_bytes(), pid)
 
     def test_real_runtime_credential_and_pty(self):
@@ -215,8 +246,7 @@ class InstallerTests(unittest.TestCase):
         manifest = json.loads((self.root / "manifest.json").read_text())
         self.assertEqual(manifest["binary"], self.binary_hash)
         self.assertEqual(hashlib.sha256((self.root / "openab-pty").read_bytes()).hexdigest(), self.binary_hash)
-        self.assertEqual(stat.S_IMODE((self.root / "credential").stat().st_mode), 0o600)
-        credential = (self.root / "credential").read_text().strip()
+        credential = self.credential
         self.assertEqual(len(credential), 64)
         self.assertNotIn(credential, (self.root / "config.toml").read_text() + self.unit.read_text())
         pid = int((self.state / "pid").read_text())
@@ -328,18 +358,18 @@ class InstallerTests(unittest.TestCase):
 
     def test_repeat_keeps_secret_and_pid(self):
         self.install()
-        before = (self.root / "credential").read_bytes()
+        before = (self.root / "config.toml").read_bytes()
         pid = (self.state / "pid").read_text()
         result = self.run_installer("--show-info")
         self.assertIn('official openab-pty transport', result.stdout)
         self.assertNotIn('Current art-term v6 does not support this transport yet.', result.stdout)
         self.run_installer()
-        self.assertEqual((self.root / "credential").read_bytes(), before)
+        self.assertEqual((self.root / "config.toml").read_bytes(), before)
         self.assertEqual((self.state / "pid").read_text(), pid)
         self.run_installer("--show-credential", success=False)
 
     def test_never_installed_inspection_friendly_without_creating_directories(self):
-        for flag in ('--show-info', '--show-credential'):
+        for flag in ('--show-info',):
             result = self.run_installer(flag, success=False)
             self.assertIn('Not installed yet.', result.stderr)
             self.assertNotIn('Bad file descriptor', result.stderr)
@@ -354,62 +384,19 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(list(self.root.parent.iterdir()), [])
         self.assertFalse((self.home / '.config').exists())
 
-    def test_sigkill_readiness_header_residue_does_not_wedge_bundle(self):
+    def test_readiness_has_no_plaintext_header_file(self):
         self.install()
-        before = (self.root / 'credential').read_bytes()
-        runtime_pid = (self.state / 'pid').read_text()
-        original_curl = shutil.which('curl', path=os.environ['PATH'])
-        self.assertIsNotNone(original_curl)
-        curl = self.stub_dir / 'curl'
-        curl.write_text('''#!/usr/bin/env python3
-import os,pathlib,signal,sys,time
-state=pathlib.Path(os.environ['HOME'])/'stub-state'
-if (state/'kill-readiness').exists():
-    header=next((a[1:] for a in sys.argv[1:] if a.startswith('@')),None)
-    if header:
-        (state/'residue-path').write_text(header)
-        deadline=time.monotonic()+2
-        while not (state/'installer-pid').exists() and time.monotonic()<deadline: time.sleep(.01)
-        os.kill(int((state/'installer-pid').read_text()),signal.SIGKILL)
-        sys.exit(0)
-os.execv(os.environ['FIXTURE_REAL_CURL'],[os.environ['FIXTURE_REAL_CURL'],*sys.argv[1:]])
-''')
-        curl.chmod(0o700)
-        (self.state / 'kill-readiness').touch()
-        env = dict(self.env, FIXTURE_REAL_CURL=original_curl)
-        child = subprocess.Popen(['bash', str(INSTALLER), '--show-info'], env=env,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        (self.state / 'installer-pid').write_text(str(child.pid))
-        try:
-            stdout, stderr = child.communicate(timeout=50)
-        except BaseException:
-            child.kill()
-            child.communicate()
-            raise
-        self.assertEqual(child.returncode, -signal.SIGKILL)
-        secret = before.strip()
-        self.assertTrue(secret not in stdout + stderr, 'Credential leaked in interrupted probe output')
-        residue = Path((self.state / 'residue-path').read_text())
-        self.assertEqual(residue.parent, self.root.parent)
-        self.assertEqual(stat.S_IMODE(residue.stat().st_mode), 0o600)
-        self.assertTrue(residue.read_bytes() == b'Authorization: Bearer ' + secret + b'\n',
-                        'Private probe header did not contain the controlled credential')
-        self.assertEqual(set(p.name for p in self.root.iterdir()),
-                         {'openab-pty', 'credential', 'config.toml', 'shell', 'service', 'manifest.json',
-                          'preview.py', 'mcp_preview.py'})
-        (self.state / 'kill-readiness').unlink()
-        self.run_installer('--show-info', env=env)
-        self.run_installer(env=env)
-        self.assertTrue(residue.exists(), 'Test must retain the interruption residue through subsequent verification')
-        self.assertTrue((self.root / 'credential').read_bytes() == before, 'Credential changed after interrupted inspection')
-        self.assertEqual((self.state / 'pid').read_text(), runtime_pid)
-        print('SIGKILL_HEADER_RESIDUE: parent_private600=true, bundle6=true, later_inspect/rerun_pass, runtime_pid_stable', flush=True)
+        self.legacy_credential()
+        self.run_installer('--show-info')
+        self.assertEqual(list(self.root.parent.glob('.headers.*')), [])
+        self.run_installer('--migrate-credential')
+        self.assertEqual(list(self.root.parent.glob('.headers.*')), [])
 
     def test_upgrade_flags_and_pending_journal_fail_before_service_change(self):
         self.run_installer('--upgrade-runtime', success=False)
         self.install()
         pid = (self.state / 'pid').read_text()
-        credential = (self.root / 'credential').read_bytes()
+        config = (self.root / 'config.toml').read_bytes()
         self.run_installer('--upgrade-runtime', '--serve', success=False)
         self.run_installer('--recover-upgrade', '--show-info', success=False)
         journal = self.root.parent / '.upgrade-intent.json'
@@ -418,13 +405,14 @@ os.execv(os.environ['FIXTURE_REAL_CURL'],[os.environ['FIXTURE_REAL_CURL'],*sys.a
         self.run_installer('--show-info', success=False)
         self.run_installer('--recover-upgrade', success=False)
         self.assertEqual((self.state / 'pid').read_text(), pid)
-        self.assertEqual((self.root / 'credential').read_bytes(), credential)
+        self.assertEqual((self.root / 'config.toml').read_bytes(), config)
 
     def test_real_runtime_upgrade_enrollment_continuity_with_fake_service_adapter(self):
         self.install()
         # A real official binary in the exact legacy managed format.
         # This tests enrollment continuity/actual restart, not real systemd gates.
         manifest = json.loads((self.root / 'manifest.json').read_text())
+        self.legacy_credential()
         manifest['format'] = 1
         for key, name in BUNDLE.LAUNCHER.items():
             (self.root / name).unlink()
@@ -436,14 +424,14 @@ os.execv(os.environ['FIXTURE_REAL_CURL'],[os.environ['FIXTURE_REAL_CURL'],*sys.a
         class FixturePlatform(BUNDLE.Platform):
             def prerequisites(self):
                 pass
-            def ready(self, official):
+            def ready(self, official, fresh_credential=None):
                 # Production Platform.ready intentionally targets fixed 18090.
                 # This adapter uses the selected fixture port, retaining the
                 # same authenticated-list and wrong-credential assertions.
                 deadline = time.monotonic() + 15
                 while True:
                     try:
-                        code, payload = case.request('/admin/sessions', credential, timeout=3)
+                        code, payload = case.request('/admin/sessions', fresh_credential or credential, timeout=3)
                         BUNDLE.require(code == 200, 'Fixture readiness authentication')
                         value = json.loads(payload)
                         BUNDLE.require(isinstance(value, dict) and isinstance(value.get('sessions'), list),
@@ -485,6 +473,28 @@ os.execv(os.environ['FIXTURE_REAL_CURL'],[os.environ['FIXTURE_REAL_CURL'],*sys.a
         self.assertIsInstance(json.loads(state if isinstance(state, bytes) else state).get('sessions', []), list)
         self.assertEqual(self.request('/admin/sessions', 'wrong')[0], 401)
         print('REAL_BINARY_UPGRADE: credential/config/shell/unit byte-identical; official sessions list; auth200/wrong401', flush=True)
+        transaction.migrate_credential()
+        self.assertFalse((self.root / 'credential').exists())
+        self.assertFalse((transaction.backup / 'credential').exists())
+        with open('/dev/full', 'wb') as unusable:
+            with self.assertRaises(OSError):
+                BUNDLE.Transaction(self.root, self.unit, transaction.platform).upgrade(credential_fd=unusable.fileno())
+        self.assertEqual(self.request('/admin/sessions', credential)[0], 200)
+        self.assertFalse((self.root.parent / '.upgrade-intent.json').exists())
+        self.assertFalse((self.root.parent / '.credential-rotation-backup').exists())
+        pid = (self.state / 'pid').read_text()
+        with tempfile.TemporaryFile(dir=self.home) as delivery:
+            transaction.upgrade(credential_fd=delivery.fileno())
+            delivery.seek(0)
+            rotated = delivery.read().decode().strip()
+        self.assertRegex(rotated, r'^[a-f0-9]{64}$')
+        self.assertNotEqual((self.state / 'pid').read_text(), pid)
+        self.assertEqual(self.request('/admin/sessions', rotated)[0], 200)
+        self.assertEqual(self.request('/admin/sessions', credential)[0], 401)
+        self.assertFalse((self.root / 'credential').exists())
+        self.assertFalse(transaction.backup.exists())
+        print('REAL_BINARY_ROTATION: new auth200, previous auth401, no plaintext file', flush=True)
+
 
     def test_service_failure_cleans_new_install(self):
         (self.state / "fail-service").touch()
@@ -496,7 +506,7 @@ os.execv(os.environ['FIXTURE_REAL_CURL'],[os.environ['FIXTURE_REAL_CURL'],*sys.a
         (self.state / "fail-serve").touch()
         self.install("--serve", success=False)
         self.assertTrue(self.root.exists())
-        self.assertEqual(self.request("/admin/sessions", (self.root / "credential").read_text().strip())[0], 200)
+        self.assertEqual(self.request("/admin/sessions", self.credential)[0], 200)
 
     def test_serve_adds_only_port_and_refuses_conflicts(self):
         (self.state / "route").write_text("unrelated")
