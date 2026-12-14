@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from html.parser import HTMLParser
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('test_report', HERE / 'test-report.py')
@@ -13,6 +15,58 @@ spec.loader.exec_module(report)
 
 
 class ReportTests(unittest.TestCase):
+    def test_design_gaps_are_separate_from_runner_exit_status(self):
+        class Structure(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+            def handle_starttag(self, tag, attrs):
+                if tag == 'div' and self.stack and self.stack[-1] == 'ul':
+                    raise AssertionError('div nested directly in ul')
+                if tag not in ('input', 'meta'):
+                    self.stack.append(tag)
+            def handle_endtag(self, tag):
+                self.assert_close(tag)
+            def assert_close(self, tag):
+                if not self.stack or self.stack.pop() != tag:
+                    raise AssertionError(f'invalid close: {tag}')
+        results = {p: [report.row('scope', 'not selected', 'NOT_RUN')] for p in report.PLATFORMS}
+        results['host'] = [report.row('runtime', 'real case', 'PASS', scenario='H-01')]
+        page = report.render(results, ['host'], 'head', 'now')
+        parser = Structure()
+        parser.feed(page)
+        self.assertEqual(parser.stack, [])
+        self.assertIn('1 passing · 0 failing · 0 pending', page)
+        self.assertIn('9 項尚無可對應', page)
+        self.assertIn('ArrowRight', page)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(report, 'REPORT', Path(directory) / 'index.html'), \
+                 patch.object(report, 'run_platform', return_value=results['host']), \
+                 patch.object(report.sys, 'argv', ['test-report.py', 'host']):
+                self.assertEqual(report.main(), 0)
+            with patch.object(report, 'REPORT', Path(directory) / 'index.html'), \
+                 patch.object(report, 'run_platform', return_value=[report.row('runner', 'not run', 'NOT_RUN')]), \
+                 patch.object(report.sys, 'argv', ['test-report.py', 'host']):
+                self.assertNotEqual(report.main(), 0)
+            with patch.object(report, 'REPORT', Path(directory) / 'index.html'), \
+                 patch.object(report, 'run_platform', return_value=[report.row('runner', 'failed', 'FAIL')]), \
+                 patch.object(report.sys, 'argv', ['test-report.py', 'host']):
+                self.assertNotEqual(report.main(), 0)
+            with patch.object(report, 'REPORT', Path(directory) / 'index.html'), \
+                 patch.object(report, 'run_platform', return_value=[]), \
+                 patch.object(report.sys, 'argv', ['test-report.py', 'host']):
+                self.assertNotEqual(report.main(), 0)
+
+    def test_pass_notes_and_unknown_status(self):
+        self.assertEqual(report.record_status({'status': 'BLOCKED', 'passed': True})[0], 'FAIL')
+        results = {p: [] for p in report.PLATFORMS}
+        results['apk'] = [report.row('step', 'recovered', 'PASS', 'initial exit 1; resumed'),
+                          report.row('native', 'observation', 'PASS', '觀測值：1.2.3')]
+        page = report.render(results, ['apk'], 'head', 'now')
+        self.assertIn('initial exit 1; resumed', page)
+        self.assertIn('觀測值：1.2.3', page)
+        self.assertEqual(page.count('pass-note'), 3)
+
     def test_report_requires_a_successful_recovery_step(self):
         original = report.ROOT
         with tempfile.TemporaryDirectory() as directory:
