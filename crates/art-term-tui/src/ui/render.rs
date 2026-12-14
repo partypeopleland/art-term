@@ -555,17 +555,15 @@ pub(super) fn draw_modal(app: &App, modal: &Modal, frame: &mut Frame) -> HitMap 
             )
         }
         Modal::Screen(form) => {
-            return draw_fields(
-                &form.fields,
-                form.active,
-                if form.previous.is_some() {
-                    "編輯 Screen"
-                } else {
-                    "新增 Screen"
-                },
-                rect,
-                frame,
-            )
+            let remote_http =
+                art_term_core::instance_mcp::screen_uses_remote_http(&form.fields[1].value);
+            let title = match (form.previous.is_some(), remote_http) {
+                (true, true) => "編輯 Screen｜HTTP 未加密，建議 HTTPS",
+                (false, true) => "新增 Screen｜HTTP 未加密，建議 HTTPS",
+                (true, false) => "編輯 Screen",
+                (false, false) => "新增 Screen",
+            };
+            return draw_fields(&form.fields, form.active, title, rect, frame);
         }
         Modal::Transfer(form) => {
             return draw_fields(

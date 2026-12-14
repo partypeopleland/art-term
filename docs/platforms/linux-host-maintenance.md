@@ -113,7 +113,7 @@ bash scripts/init-host.sh --serve
 
 重跑不會換密碼、重新下載或重啟既有受管服務；可以補上尚未完成的 Serve 路由。既有檔案被手動修改、權限變寬或有不明來源的同名服務時，腳本拒絕覆蓋，請先檢查。
 
-若安裝後 linger 被關閉，可重跑 `bash scripts/init-host.sh --enable-linger`，重新啟用並驗證開機常駐；不會換認證或重啟 runtime。`--serve`／`--enable-linger` 需要可用的 sudo。`--show-info`／`--show-credential` 也會檢查服務就緒與認證，因此停止中的服務需先恢復，才能使用這兩個檢視命令。
+若安裝後 linger 被關閉，可重跑 `bash scripts/init-host.sh --enable-linger`，重新啟用並驗證開機常駐；不會換認證或重啟 runtime。`--serve`／`--enable-linger` 需要可用的 sudo。`--show-info` 會核對受管設定與服務就緒。停止中的服務需先恢復。
 
 ## 管理憑證
 
@@ -123,13 +123,16 @@ bash scripts/init-host.sh --serve
 bash scripts/init-host.sh --show-info
 ```
 
-在自己的互動終端顯示 admin credential，先存入密碼管理器，再填入 App 的 Bearer auth token 欄位：
+首次安裝只在自己的互動終端交付一次 admin credential。存入密碼管理器後再貼到 App 的 Bearer auth token 欄位。自動化請開啟受保護的可寫 fd 並傳入 `--credential-fd FD`，流程須在安裝完成前讀取交付結果。沒有互動終端或顯式 fd 時會拒絕安裝。Host 僅需保存設定中的 `sha256:` verifier，且已移除 `--show-credential`。
+
+舊安裝先確認客戶端或密碼管理器已有可用的管理憑證，再執行下列命令。第一步驗證舊憑證，移除受管安裝與已驗證備份中的舊明文副本，並保留服務和既有 Shell。第二步請排維護時間，會重啟 Host 並結束所有 Shell，成功後將新憑證交付一次。自動化輪替也可加 `--credential-fd FD`。
 
 ```bash
-bash scripts/init-host.sh --show-credential
+bash scripts/init-host.sh --migrate-credential
+bash scripts/init-host.sh --rotate-credential
 ```
 
-腳本要求 stdin、stdout 都是互動終端，並將 credential 寫到 `/dev/tty`；不要將終端畫面、scrollback 或憑證貼到 issue／聊天。主機保留 owner-only、`0600` 的 credential 檔，以便安裝視窗關閉後再次取得。它與短期 attach token、Tailscale auth key及設定裡的 `sha256:` verifier用途不同。
+輪替後更新各客戶端的 Bearer auth token。中途斷電或程序遭強制終止時，可用 `--recover-upgrade` 復原有交易紀錄的輪替，再重新執行。
 
 ## 確認與排查
 
@@ -159,7 +162,7 @@ curl --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}\n' https://
 | HTTPS 入口回傳 502／504 | 先查 `tailscale serve status` 的轉送目標是否仍有服務。502 是入口無法正常轉送，504 是入口等待上游逾時；不據此判定 App 與 Runtime 版本不相容。對照本機 Runtime 與原 HTTPS 網址的 `/admin/sessions` 回應，修正已確認的路由或服務問題。保留其他 handler，不使用 `tailscale serve reset`。 |
 | 本機 runtime 未就緒 | 查看上述 user journal／status；既有服務可自行 `systemctl --user restart art-term-openab-pty.service`，重啟會結束原 session |
 | CLI 指令找不到 | 新 Shell 讀 `.bashrc`；自行確認 PATH／CLI。service 保留 `.local/bin`、`.cargo/bin` 搜尋路徑以相容既有工具，不表示必須安裝 Cargo |
-| credential 遺失／懷疑外洩 | 先停服務／撤除專用入口，再進行明確的重新初始化；不可把 verifier 當密碼，也不能只改 credential 檔 |
+| credential 遺失／懷疑外洩 | 在維護時段依上方流程輪替，並更新客戶端 |
 
 session 預設最多四個、絕對期限 12 小時、離線 idle 8 小時，輸出 ring 1MiB，attach token 15 分鐘。更新 token 不會延長原 session 的絕對期限。runtime／Host 重啟會失去 session；此腳本不是永久工作保留工具。上游的程序終止是 best effort，Host 的 systemd control group 提供服務停止時的額外清理，仍不代表任意程序逃逸都不可能。
 
@@ -167,7 +170,7 @@ session 預設最多四個、絕對期限 12 小時、離線 idle 8 小時，輸
 
 | 路徑 | 內容 |
 |---|---|
-| `~/.local/share/art-term/openab-pty/` | binary、shell wrapper、設定、credential、manifest |
+| `~/.local/share/art-term/openab-pty/` | binary、shell wrapper、包含 verifier 的設定、manifest |
 | `~/.config/systemd/user/art-term-openab-pty.service` | 使用者服務 |
 
 先查看 `tailscale serve status --json`。**只有當 `8443` 唯一 handler 是 `/` → `http://127.0.0.1:18090`，且未新增其他 handler／Funnel，才可移除此 port**。這可能是原先就存在的相同路由；不確定所有權時請保留：
@@ -218,7 +221,7 @@ bash scripts/init-host.sh --upgrade-runtime
 bash scripts/init-host.sh --upgrade-runtime --binary /absolute/path/openab-pty --sha256 YOUR_64_HEX_SHA256
 ```
 
-**`--upgrade-runtime` 本身就是結束所有既有 PTY 的明確授權。** 可非互動執行，不再詢問確認。所有 session、輸入狀態與 token 都會失去；完成後由使用者重新建立。credential、config、shell wrapper 與服務檔逐位元保留，App 原有認證不需重填。升級不能同時使用 `--serve`、`--enable-linger` 或檢視 flags。
+**`--upgrade-runtime` 本身就是結束所有既有 PTY 的明確授權。** 可非互動執行，不再詢問確認。所有 session、輸入狀態與 token 都會失去；完成後由使用者重新建立。config、shell wrapper 與服務檔逐位元保留，App 原有認證不需重填。升級不能同時使用 `--serve`、`--enable-linger` 或檢視 flags。
 
 腳本只接受 enabled、未 masked、無 drop-in、`Restart=on-failure` 的受管 user unit，且狀態為 active/running 或 inactive/dead。必須由正常登入取得有效 user bus、`XDG_RUNTIME_DIR` 與已啟用 linger。active 服務另核對 MainPID UID、執行檔 path/digest、unit path／載入內容與此 unit 的 cgroup；未知程序、failed／transitioning 狀態、殘留程序或不符設定會停止，不會代殺其他程序。原本 inactive 的服務升級後仍 inactive。
 
@@ -226,7 +229,7 @@ bash scripts/init-host.sh --upgrade-runtime --binary /absolute/path/openab-pty -
 
 ### 中斷與復原
 
-私人交易檔案都在 `$HOME/.local/share/art-term/`：`.upgrade-intent.json` 為 owner-only durable journal，`.upgrade-backup/` 為完整私人 bundle（含 credential），`.upgrade-last.json` 為最近完成／復原記錄。目錄 `0700`、檔案 `0600`（binary／shell `0700`）。請勿貼出或提交這些檔案。
+私人交易檔案都在 `$HOME/.local/share/art-term/`：`.upgrade-intent.json` 為 owner-only durable journal，`.upgrade-backup/` 為完整私人 bundle（舊版備份可能含 credential），`.upgrade-last.json` 為最近完成／復原記錄。目錄 `0700`、檔案 `0600`（binary／shell `0700`）。請勿貼出或提交這些檔案。
 
 若停電、SIGKILL 或下一次執行發現未完成 journal，一般操作會拒絕，請在原帳號執行：
 
@@ -238,7 +241,7 @@ bash scripts/init-host.sh --recover-upgrade
 
 `--recover-upgrade` 只處理仍有 `.upgrade-intent.json` 的未完成交易。升級成功後只留下 `.upgrade-last.json` 與私人 backup，目前沒有已審查的自動回復舊版本流程；沒有 active journal 時，這個 flag 不會回復已完成的升級。若成功後仍需回到舊版本，先保留 backup 並安排明確的人工方案與審查，不要自行重建 journal 或把「保留備份」當作已支援自動 rollback。
 
-readiness 的 bearer header 暫存檔放在 owner-only parent `$HOME/.local/share/art-term/.headers.*`，不放進受管 bundle。正常探測會刪除它；SIGKILL 留下的 `0600` 檔案仍含私人 credential，不能公開或提交，但不會令 bundle 檔案核對失敗。確認沒有 installer 執行後，才在私人目錄人工查核並移除已確認的暫存檔。
+readiness 經由管線交付 bearer header，主機檔案只保存 verifier。曾由舊安裝器留下的 `.headers.*` 可能含舊憑證。完成輪替後，在私人目錄檢查並清除確認屬於舊安裝器的暫存檔。
 
 驗收成功且已確認不需要回復舊版本後，才由你明確移除最近的私人 backup；腳本不自動刪 credential 材料，也不累積多個備份。**先確認沒有 `.upgrade-intent.json` 且 `.upgrade-last.json` 是 VERIFIED／RECOVERED，再移除下列精確目錄：**
 

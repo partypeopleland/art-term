@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import type { Ref } from 'vue'
 import type { TerminalHandle } from '../shared/terminal/handle'
+import { encodeTerminalPaste } from '../shared/terminal/paste'
 
 export type SpecialKey =
   | 'esc'
@@ -53,7 +54,7 @@ export interface MobileInput {
   wrap(el: HTMLElement, real: TerminalHandle): TerminalHandle
 }
 
-export function createMobileInput(): MobileInput {
+export function createMobileInput(onUnsafePaste?: () => void): MobileInput {
   const ctrlLatch = ref(false)
   let suspended = false
   const discarders = new Set<() => void>()
@@ -134,9 +135,23 @@ export function createMobileInput(): MobileInput {
     const onFreshInput = (ev: Event): void => {
       if (!suspended && !imeActive && !(ev instanceof KeyboardEvent && ev.isComposing)) discardedComposition = false
     }
+    const onPaste = (event: ClipboardEvent): void => {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      if (disposed || suspended || imeActive || !cb) return
+      const text = event.clipboardData?.getData('text/plain') ?? ''
+      const encoded = encodeTerminalPaste(text, real.bracketedPasteMode?.() ?? false)
+      if (encoded === null) {
+        onUnsafePaste?.()
+      } else if (encoded) {
+        discardedComposition = false
+        clearCommit()
+        cb(encoded)
+      }
+    }
     discarders.add(discard)
     el.addEventListener('keydown', onFreshInput, true)
-    el.addEventListener('paste', onFreshInput, true)
+    el.addEventListener('paste', onPaste, true)
 
     // The wrapped handle's own interceptor runs first: a latched Ctrl +
     // single-char hardware keydown is converted and swallowed so xterm does
@@ -210,7 +225,7 @@ export function createMobileInput(): MobileInput {
         el.removeEventListener('compositionstart', onCompStart)
         el.removeEventListener('compositionend', onCompEnd)
         el.removeEventListener('keydown', onFreshInput, true)
-        el.removeEventListener('paste', onFreshInput, true)
+        el.removeEventListener('paste', onPaste, true)
         real.dispose()
       }
     }

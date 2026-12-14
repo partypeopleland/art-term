@@ -188,12 +188,10 @@ class App:
     def manage(self):
         self.node('desktop-settings').click()
         self.node('settings-connections').click()
-        self.node('runtime-host-form')
+        self.node('runtime-host-list')
 
     def settings(self):
-        self.node('desktop-settings').click()
-        self.node('settings-screens').click()
-        self.node('screen-settings')
+        self.manage()
 
     def main_page(self):
         for element in self.find('[data-testid=desktop-workspace]'):

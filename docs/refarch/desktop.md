@@ -30,13 +30,15 @@ Main 的 Screens 列出實際儲存的桌面與數量，可像其他分類收合
 
 每個 live Shell 分頁都能開 Screen 選單，與 Host 的舊 `desktop_transport` 無關。第一次可選任意 Screen，再次可切換或停止預覽；清單共用，指派只作用於該工作 Shell。切換先清除舊圖，後端依 Screen id／revision 與本次請求核對來源，關頁、背景、切換或設定修改後的晚到圖片不得重新顯示。App 重開或接管工作後查詢該 Shell 的現有指派，以當前本機憑證實際擷取成功後恢復預覽。跨裝置匯入設定後，本機 Screen ID 可不同；新版受控端會回報既有指派的 URL，App 只在本機找到唯一相同 URL 的 Screen 時重新驗證並恢復。恢復只讀取既有指派，不改寫 Shell 的 Screen 身分、憑證或 generation；工具就緒另以既有 broker 的憑證實際查詢工具清單並核對 generation。無法辨識外端指派、版本不符或預覽驗證失敗時保留 broker 狀態並顯示錯誤，不顯示舊圖或改選其他 Screen。較舊的存活 Shell 若不回報 URL，相同本機 ID／revision 仍可恢復；外端 ID 則須使用者明確重新選擇 Screen，不需為此重啟工作 Shell。
 
-預覽標題顯示所選 Screen，圖片下方不顯示擷取時間或工具接入說明，以保留畫面空間；擷取與操作錯誤仍顯示。立即擷取、定時與手動更新只在當前可見分頁進行；停止預覽只停止取圖，並不清除已配置的 AI 工具。「取消桌面工具」才向該 Shell broker 送 clear，清除其 token 並停止預覽。關頁、detach、App 關閉只釋放本機連線與預覽；Shell supervisor 結束時釋放其記憶體指派；CLI stdio EOF 不清除 Shell 選擇。所有操作都不停止共享桌面、瀏覽器、instance-mcp 或使用者工作 Shell。
+預覽標題顯示所選 Screen，圖片下方不顯示擷取時間或工具接入說明，以保留畫面空間；擷取與操作錯誤仍顯示。立即擷取、定時與手動更新只在當前可見分頁進行；停止預覽只停止取圖，並不清除已配置的 AI 工具。修改或刪除仍被使用的 Screen 設定時，各平台停止顯示本機預覽及工具就緒狀態，提示舊的遠端工具授權可能仍有效，並保留取消操作。「取消桌面工具」才向該 Shell broker 送 clear，清除其 token 並停止預覽。關頁、detach、App 關閉只釋放本機連線與預覽；Shell supervisor 結束時釋放其記憶體指派；CLI stdio EOF 不清除 Shell 選擇。所有操作都不停止共享桌面、瀏覽器、instance-mcp 或使用者工作 Shell。
 
 ## 原生 MCP 傳輸
 
 App 原生層保存及解密 token，WebView 只接收非秘密 metadata 與已驗證圖片，不能讀回已存 token。每次操作協商 MCP `initialize`、`notifications/initialized` 與 `Mcp-Session-Id`，接受有界 JSON／SSE，核對 JSON-RPC id、error、`isError`、PNG／JPEG 與尺寸。預覽直接呼叫 screenshot，不以 `tools/list` 成功作為前置。
 
-URL 不允許帳密、query 或 fragment。HTTPS 使用正常憑證驗證；HTTP 僅允許 loopback 或 Tailnet 位址 `100.64.0.0/10`、`fd7a:115c:a1e0::/48`。每次新連線解析並固定到驗證過的位址，不接受 redirect 或環境 proxy。App 與 adapter 使用同一規則。JSON／SSE 最多 16 MiB，每個 JSON-RPC 請求各以 20 秒為逾時上限；每次操作結束 best-effort DELETE MCP session，不因失敗重播工具呼叫。圖片及回應另受格式、大小與尺寸界限保護。
+URL 禁止帳密、query 或 fragment。HTTPS 使用正常憑證驗證。App、adapter 與舊版 Host 預覽 helper 只允許明文 HTTP 連到 loopback、 `100.64.0.0/10` 或 `fd7a:115c:a1e0::/48`，連線使用解析時已驗證的位址，拒絕 redirect 與環境 proxy。Screen 表單對非 loopback HTTP 顯示未加密提示。`100.64.0.0/10` 同時用於其他 CGNAT 網路，跨網路使用時建議設定 HTTPS。
+
+JSON／SSE 最多 16 MiB，每個 App JSON-RPC 請求的逾時上限為 20 秒。每次操作結束時盡力送出 DELETE MCP session，失敗時保留呼叫結果。圖片及回應另受格式、大小與尺寸界限保護。
 
 工具取消依逾時／關閉連線收尾；協定可用時 best-effort 發送 `notifications/cancelled`。取消不能保證撤銷上游已開始的操作。錯誤訊息不回顯 token 或完整私人設定。
 

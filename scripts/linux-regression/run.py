@@ -134,8 +134,9 @@ class WS:
         self.sock.sendall((f'GET /pty/{name}?since={since} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
                            'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
                            f'Sec-WebSocket-Key: {key}\r\nAuthorization: Bearer {token}\r\n\r\n').encode())
+        deadline = time.monotonic() + 5
         while b'\r\n\r\n' not in self.pending:
-            self.need(len(self.pending) + 1)
+            self.need(len(self.pending) + 1, deadline)
             require(len(self.pending) < 65536, 'WS handshake bound')
         header, self.pending = self.pending.split(b'\r\n\r\n', 1)
         require(header.startswith(b'HTTP/1.1 101 '), 'WS upgrade')
@@ -144,8 +145,12 @@ class WS:
         self.notice = json.loads(notice[1])
         require(self.notice.get('type') == 'attach-notice', 'attach notice')
 
-    def need(self, count):
+    def need(self, count, deadline):
         while len(self.pending) < count:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('WebSocket receive deadline')
+            self.sock.settimeout(remaining)
             part = self.sock.recv(max(4096, min(65536, count - len(self.pending))))
             require(part, 'WS ended early')
             self.pending += part
@@ -160,19 +165,21 @@ class WS:
         self.send(1, json.dumps({'v': 1, **value}).encode())
 
     def recv(self, timeout):
-        self.sock.settimeout(max(.01, timeout))
+        deadline = time.monotonic() + max(0, timeout)
         while True:
-            self.need(2)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('WebSocket receive deadline')
+            self.need(2, deadline)
             first, second = self.pending[:2]
             size, offset = second & 127, 2
             require(first & 0x80 and not second & 0x80, 'server frame flags')
             if size in (126, 127):
                 width = 2 if size == 126 else 8
-                self.need(2 + width)
+                self.need(2 + width, deadline)
                 size = int.from_bytes(self.pending[2:2 + width], 'big')
                 offset += width
             require(size <= 12 * 1024 * 1024, 'WS frame bound')
-            self.need(offset + size)
+            self.need(offset + size, deadline)
             raw, self.pending = self.pending[offset:offset + size], self.pending[offset + size:]
             opcode = first & 15
             if opcode == 9:

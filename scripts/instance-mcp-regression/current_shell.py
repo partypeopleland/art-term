@@ -32,6 +32,16 @@ with tempfile.TemporaryDirectory(prefix='art-generic-') as folder:
   assert tool(first,'current_target')['isError'] and tool(second,'current_target')['isError'] and not a.events and not b.events
   bridge.configure(one.binding,a.config());bridge.configure(two.binding,b.config())
   assert target(first)['id']=='desktop-A' and target(second)['id']=='desktop-B'
+  # The ordinary Shell tool process may inspect its target via MCP. The
+  # same process must not use the App control protocol to clear the grant.
+  control_attempt = (
+   'import runpy; '
+   'api = runpy.run_path(' + repr(str(ROOT/'scripts/instance_bridge.py')) + '); '
+   'print(api["configure"](' + repr(one.binding) + ', {"op": "clear"}))'
+  )
+  denied = one.command('python3 -c ' + shlex.quote(control_attempt) + '; echo CONTROL_STATUS=$?').decode()
+  assert 'CONTROL_STATUS=1' in denied, 'Shell descendant reached the App control protocol'
+  assert target(first)['id']=='desktop-A'
   ta=target(first)
   assert tool(first,'call_target_tool',{'name':'browser_title','arguments':{},'expected_target':ta})['_meta']['artTermTarget']==ta
   config=[]

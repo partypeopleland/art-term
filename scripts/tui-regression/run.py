@@ -535,8 +535,15 @@ def main():
             app.wait(lambda: bool(app.image_cells("141ef0")), "valid image recovers after invalid screenshot", timeout=40)
             passed("Delayed stale screenshot cannot cross tabs; invalid image clears and valid capture recovers")
 
+            def clear_count():
+                return sum(
+                    event.get("method") == "tools-control" and event.get("action") == "clear"
+                    and event.get("binding") == first for event in runtime.snapshot()["events"]
+                )
+
             app.prefix("1")
             app.wait(lambda: bool(app.image_cells("f01e14")), "A binding before revision edit", timeout=40)
+            before_edit = clear_count()
             app.prefix("h")
             app.idle()
             app.select_tree("Screen-A")
@@ -550,7 +557,8 @@ def main():
             app.send(b"\x13")
             app.wait(lambda: "Screen-A-renamed" in app.text() and "編輯 Screen" not in app.text(), "edited Screen revision saved")
             app.idle()
-            app.wait(lambda: "桌面設定已變更" in "".join(app.text().split()) and not app.image_cells("f01e14"), "revision edit removes old binding")
+            app.wait(lambda: "仍可能沿用舊授權" in "".join(app.text().split()) and not app.image_cells("f01e14"), "revision edit stops preview and reports retained authorization")
+            assert clear_count() == before_edit, "Screen edit must leave revocation explicit"
             edited_profiles = tomllib.loads(config.read_text())["desktops"]
             assert next(p for p in edited_profiles if p["id"] == edited_screen["id"])["name"] == "Screen-A-renamed"
             assert any(p["name"] == "Screen-B" for p in edited_profiles)
@@ -560,13 +568,15 @@ def main():
             app.prefix("h")
             app.idle()
             app.select_tree("Screen-A-renamed")
+            before_delete = clear_count()
             app.action("Delete")
             app.wait_text("確認 / Confirm")
             app.send("y")
             app.wait(lambda: len(tomllib.loads(config.read_text()).get("desktops", [])) == 1 and "Screen-A-renamed" not in app.text(), "Screen deletion completed")
-            app.wait(lambda: "桌面設定已變更" in "".join(app.text().split()) and not app.image_cells("f01e14"), "deleted Screen binding cleared")
+            app.wait(lambda: "仍可能沿用舊授權" in "".join(app.text().split()) and not app.image_cells("f01e14"), "Screen deletion stops preview and reports retained authorization")
+            assert clear_count() == before_delete, "Screen deletion must leave revocation explicit"
             app.wait_text("Screen-B")
-            passed("Screen edit rotates token and invalidates old revision; confirmed deletion clears bindings")
+            passed("Screen edit and deletion invalidate the local preview and leave remote revocation explicit")
             app.idle()
             app.prefix("1")
             app.prefix("t")

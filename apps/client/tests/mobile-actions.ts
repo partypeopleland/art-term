@@ -10,7 +10,12 @@ export async function flushMobile(): Promise<void> {
 export async function showMobileMain(wrapper: ReturnType<typeof mount>): Promise<void> {
   await wrapper.get('[data-testid="terminal-to-list"]').trigger('click')
   if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(220)
-  else await new Promise(resolve => setTimeout(resolve, 220))
+  else await vi.waitFor(() => {
+    const main = wrapper.get('[data-testid="terminal-to-list"]')
+    if (main.attributes('aria-current') !== 'page' || wrapper.classes().includes('swipe-animating')) {
+      throw new Error('Main transition has not completed')
+    }
+  })
   await flushMobile()
 }
 

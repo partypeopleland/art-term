@@ -323,8 +323,10 @@ fn failed_windows_replace_preserves_disk_and_memory() {
             })
         )
         .is_err());
-    assert_eq!(store.list().unwrap(), vec![p]);
+    // Release the exclusive handle before reading the store back: `list()`
+    // re-checks the on-disk fingerprint via `read_source(&self.path)`.
     drop(held);
+    assert_eq!(store.list().unwrap(), vec![p]);
     assert_eq!(std::fs::read(path).unwrap(), original);
 }
 #[test]

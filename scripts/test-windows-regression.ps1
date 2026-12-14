@@ -82,13 +82,16 @@ try {
         Invoke-RegressionCheck 'frontend-typecheck' 'npm.cmd' @('--prefix', 'apps/client', 'run', 'typecheck')
         Invoke-RegressionCheck 'frontend-tests' 'npm.cmd' @('--prefix', 'apps/client', 'test', '--', '--reporter=verbose')
         Invoke-RegressionCheck 'rust-format' 'cargo' @('fmt', '--all', '--check')
+        Invoke-RegressionCheck 'frontend-build' 'npm.cmd' @('--prefix', 'apps/client', 'run', 'build')
         Invoke-RegressionCheck 'rust-tests' 'cargo' @('test', '--workspace', '--locked')
         Invoke-RegressionCheck 'gui-check' 'cargo' @('check', '-p', 'art-term-gui', '--locked')
     }
     if ($Suite -ne 'Unit') {
         $PythonPath = (Resolve-Path -LiteralPath $PythonPath -ErrorAction Stop).Path
         Invoke-RegressionCheck 'python-preflight' $PythonPath @('-c', 'import aiohttp, cryptography, requests, selenium, PIL')
-        Invoke-RegressionCheck 'frontend-build' 'npm.cmd' @('--prefix', 'apps/client', 'run', 'build')
+        if ($Suite -eq 'E2E') {
+            Invoke-RegressionCheck 'frontend-build' 'npm.cmd' @('--prefix', 'apps/client', 'run', 'build')
+        }
         # Debug only: the existing release compile guard forbids openab-fixture.
         Invoke-RegressionCheck 'fixture-build' 'cargo' @('build', '-p', 'art-term-gui', '--locked', '--features', 'openab-fixture')
         Invoke-RegressionCheck 'native-e2e' $PythonPath @(

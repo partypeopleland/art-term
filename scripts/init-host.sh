@@ -8,10 +8,10 @@ readonly UPSTREAM_COMMIT=b82a36620a76c84a67bc6a7ab316cbc60a30e1a9
 readonly UNIT=art-term-openab-pty.service
 readonly PORT=18090
 readonly HTTPS_PORT=8443
-binary='' binary_hash='' serve=false linger=false info=false show_secret=false upgrade=false recover=false
+binary='' binary_hash='' serve=false linger=false info=false migrate_credential=false rotate_credential=false upgrade=false recover=false
 desktop_config='' recover_desktop=false rollback_desktop=false
 user='' root='' unit_dir='' unit_file='' parent='' dns='' state=''
-scratch='' installed=false enabled=false committed=false
+credential='' credential_fd='' scratch='' installed=false enabled=false committed=false
 readonly RUNTIME_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/openab-runtime
 readonly HELPER=$RUNTIME_DIR/host_bundle.py
 
@@ -28,13 +28,17 @@ loopback 127.0.0.1:18090. No Rust/Cargo, Docker or source patches are needed.
                       Install a local unmodified official binary instead of
                       downloading (required on aarch64). PATH must be an
                       absolute regular file, HEX its 64-digit sha256.
+  --credential-fd FD  Deliver the new credential to an open writable fd >= 3
+                      (fd 9 is reserved). Otherwise requires an interactive tty.
   --enable-desktop PATH
                       Opt into the preview launcher; reads MCP URL/token from
                       an owner-only 0600 JSON config.
 
 Existing installation (normal reruns keep credentials and the running service):
   --show-info         Inspect the installation without changing it.
-  --show-credential   Also print its admin credential ONLY to a real terminal.
+  --migrate-credential  Remove the legacy plaintext copy without restarting.
+  --rotate-credential   Replace the verifier and deliver a new credential.
+                        Restarts the Host and terminates all Shells.
   --enable-linger     Enable boot persistence on the existing service.
   --serve             Add the private HTTPS :8443 route; fails safely on conflict.
   --enable-desktop PATH
@@ -71,7 +75,13 @@ parse_args() {
       --serve) serve=true;;
       --enable-linger) linger=true;;
       --show-info) info=true;;
-      --show-credential) show_secret=true; info=true;;
+      --show-credential) die 'Credential readback was removed. See the Host maintenance guide.';;
+      --migrate-credential) migrate_credential=true;;
+      --rotate-credential) rotate_credential=true;;
+      --credential-fd)
+        (($# >= 2)) || die "$1 needs an open writable fd"
+        [[ $2 =~ ^[0-9]{1,5}$ && $2 != 0* ]] && (( $2 >= 3 && $2 != 9 )) || die "Invalid credential output fd"
+        credential_fd=$2; shift;;
       --binary|--sha256)
         (($# >= 2)) || die "$1 needs a value"
         if [[ $1 == --binary ]]; then binary=$2; else binary_hash=$2; fi
@@ -99,6 +109,16 @@ preflight_checks() {
   fi
   if [[ $recover_desktop == true || $rollback_desktop == true ]]; then
     [[ $recover_desktop != "$rollback_desktop" && -z $desktop_config && -z $binary && -z $binary_hash && $info == false && $upgrade == false && $recover == false && $serve == false && $linger == false ]] || die 'Desktop recovery/rollback must be used alone.'
+  fi
+  if [[ $migrate_credential == true || $rotate_credential == true ]]; then
+    [[ $migrate_credential != "$rotate_credential" && $info == false && $upgrade == false && $recover == false && $recover_desktop == false &&
+       $rollback_desktop == false && $serve == false && $linger == false && -z $desktop_config &&
+       -z $binary && -z $binary_hash ]] || die 'Credential migration or rotation must be used alone.'
+    [[ $migrate_credential == false || -z $credential_fd ]] || die 'Migration does not deliver a credential.'
+  fi
+  if [[ -n $credential_fd ]]; then
+    [[ $info == false && $upgrade == false && $recover == false &&
+       $recover_desktop == false && $rollback_desktop == false ]] || die 'Credential fd is for first installation.'
   fi
   [[ $upgrade == false || ( $recover == false && $info == false && $serve == false && $linger == false ) ]] || die 'Upgrade conflicts with recovery, inspection, Serve or linger flags.'
   [[ $recover == false || ( $upgrade == false && $info == false && $serve == false && $linger == false && -z $binary && -z $binary_hash ) ]] || die 'Recovery must be used alone.'
@@ -196,6 +216,18 @@ dispatch_existing() {
     exit 0
   fi
   python3 "$HELPER" pending --root "$root" --unit "$unit_file"
+  if [[ $rotate_credential == true ]]; then
+    verify_installation
+    prepare_credential_delivery
+    python3 "$HELPER" rotate-credential --root "$root" --unit "$unit_file" --credential-fd "$credential_fd"
+    exit 0
+  fi
+  if [[ $migrate_credential == true ]]; then
+    verify_installation
+    verify_ready
+    python3 "$HELPER" migrate-credential --root "$root" --unit "$unit_file"
+    exit 0
+  fi
   if [[ -n $desktop_config && ( -e $root || -e $unit_file ) ]]; then
     [[ $serve == false && $linger == false ]] || die 'Existing desktop activation cannot change Serve or linger.'
     python3 "$HELPER" desktop-enable --root "$root" --unit "$unit_file" --desktop-config "$desktop_config" --binary "$binary" --sha256 "${binary_hash,,}"
@@ -233,7 +265,7 @@ PY
   fi
   [[ $(loginctl show-user "$user" -p Linger --value) == yes ]] || die "Enable boot persistence first: sudo loginctl enable-linger $user (or pass --enable-linger)."
   scratch=$(mktemp -d "$parent/.install.XXXXXXXX")
-  local desktop_args=() generated credential verifier
+  local desktop_args=() generated verifier
   [[ -z $desktop_config ]] || desktop_args=(--desktop-config "$desktop_config")
   python3 "$HELPER" build --root "$scratch" --binary "$binary" --sha256 "${binary_hash,,}" "${desktop_args[@]}"
   generated=$("$scratch/openab-pty" --generate-admin-credential)
@@ -241,8 +273,7 @@ PY
   verifier=$(printf '%s\n' "$generated" | sed -n 's/^admin_credential_hash = "\(sha256:[a-f0-9]*\)"$/\1/p')
   [[ $credential =~ ^[a-f0-9]{64}$ && $verifier =~ ^sha256:[a-f0-9]{64}$ ]] || die 'Unexpected upstream credential format.'
   [[ "sha256:$(printf '%s' "$credential" | sha256sum | cut -d ' ' -f 1)" == "$verifier" ]] || die 'Generated verifier mismatch.'
-  printf '%s\n' "$credential" > "$scratch/credential"
-  unset generated credential
+  unset generated
   cat > "$scratch/shell" <<'SH'
 #!/bin/bash
 exec /bin/bash -i
@@ -293,29 +324,41 @@ EOF
   timeout 30 systemctl --user enable --now "$UNIT"
 }
 
-# Readiness does not put bearer credentials in process arguments or logs.
-ready() {
-  local headers code
-  # Keep SIGKILL residue outside the exact-six-file managed bundle.
-  headers=$(mktemp "$parent/.headers.XXXXXXXX")
-  printf 'Authorization: Bearer %s\n' "$(cat "$root/credential")" > "$headers"
-  code=$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time 5 \
-    --header "@$headers" "http://127.0.0.1:$PORT/admin/sessions") || code=000
-  rm -f -- "$headers"
-  [[ $code == 200 ]]
+# Readiness keeps the bearer in memory and passes its header through a pipe.
+session_status() {
+  printf 'Authorization: Bearer %s\n' "$1" |
+    curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time 5 \
+      --header @- "http://127.0.0.1:$PORT/admin/sessions"
 }
 
 verify_ready() {
-  if [[ $installed == true ]]; then
-    for _ in {1..10}; do ready && break; sleep 1; done
+  local probe=${credential:-invalid-readiness-probe} expected=401 code=000 attempt
+  if [[ -s $root/credential && -z $credential ]]; then
+    probe=$(<"$root/credential")
   fi
-  ready || die "Runtime is not ready. Inspect: journalctl --user -u $UNIT -n 50"
-  local wrong
-  wrong=$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --max-time 5 \
-    --header 'Authorization: Bearer invalid-readiness-probe' "http://127.0.0.1:$PORT/admin/sessions") || wrong=000
-  [[ $wrong == 401 ]] || die 'Unauthenticated access was not rejected.'
+  [[ $probe == invalid-readiness-probe ]] || expected=200
+  for attempt in {1..10}; do
+    code=$(session_status "$probe") || code=000
+    [[ $code != 000 || $installed == true ]] || break
+    [[ $code != "$expected" ]] || break
+    [[ $installed == true ]] || break
+    sleep 1
+  done
+  [[ $code == "$expected" ]] || die "Runtime is not ready. Inspect: journalctl --user -u $UNIT -n 50"
+  if [[ $expected == 200 ]]; then
+    [[ $(session_status invalid-readiness-probe) == 401 ]] || die 'Unauthenticated access was not rejected.'
+  fi
   timeout 10 systemctl --user is-active --quiet "$UNIT" || die 'Service is not active.'
-  committed=true
+}
+
+prepare_credential_delivery() {
+  if [[ -z $credential_fd ]]; then
+    [[ -t 0 && -t 1 ]] || die 'Noninteractive first installation requires --credential-fd.'
+    exec 8>/dev/tty || die 'Cannot open a controlling terminal for credential delivery.'
+    credential_fd=8
+  fi
+  python3 -c 'import fcntl, os, sys; sys.exit((fcntl.fcntl(1, fcntl.F_GETFL) & os.O_ACCMODE) == os.O_RDONLY)' \
+    >&"$credential_fd" || die 'Credential output fd must be open and writable.'
 }
 
 serve_state() {
@@ -350,7 +393,7 @@ configure_ingress() {
 }
 
 print_summary() {
-  printf '\nHost runtime ready (local authentication verified).\n'
+  printf '\nHost runtime ready (local readiness verified).\n'
   printf 'Shell user: %s\nTailnet DNS: %s\n' "$user" "$dns"
   printf 'Tailnet IPv4: '; timeout 10 tailscale ip -4
   if [[ $state == managed ]]; then
@@ -361,13 +404,9 @@ print_summary() {
       printf 'HTTPS :8443 currently belongs to another route/Funnel; existing configuration was preserved.\n'
     fi
   fi
-  printf 'Admin credential: hidden; run bash scripts/init-host.sh --show-credential in your terminal.\n'
-  printf 'Service: %s\nConfig: %s/config.toml\nCredential file: %s/credential (0600)\n' "$UNIT" "$root" "$root"
+  printf 'Service: %s\nConfig: %s/config.toml\n' "$UNIT" "$root"
   printf 'Remote access/phone Shell test still required; use a current art-term client (official openab-pty transport).\n'
-  if [[ $show_secret == true ]]; then
-    [[ -t 1 && -t 0 ]] || die 'Credential display requires an interactive terminal; do not pipe/redirect it.'
-    printf 'Admin credential (keep private): %s\n' "$(cat "$root/credential")" > /dev/tty
-  fi
+
 }
 
 main() {
@@ -375,6 +414,9 @@ main() {
   preflight_checks
   trap cleanup EXIT
   prepare_workspace
+  if [[ ( -e $root || -e $unit_file ) && -n $credential_fd && $rotate_credential == false ]]; then
+    die 'Credential fd is for first installation.'
+  fi
   dispatch_existing
   dns=$(tailnet_info)
   if [[ -e $root || -e $unit_file ]]; then
@@ -382,9 +424,15 @@ main() {
   elif [[ $info == true ]]; then
     die 'Not installed yet. Run without --show-info first.'
   else
+    prepare_credential_delivery
     install_fresh
   fi
   verify_ready
+  if [[ $installed == true ]]; then
+    printf '%s\n' "$credential" >&"$credential_fd" || die 'Credential delivery failed.'
+    unset credential
+  fi
+  committed=true
   configure_ingress
   print_summary
 }

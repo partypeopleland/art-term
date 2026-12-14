@@ -8,7 +8,7 @@ mod catalog_path;
 mod ephemeral;
 pub mod history;
 pub mod profiles;
-pub use ephemeral::ShellOwnership;
+pub use ephemeral::{is_auxiliary_shell_name, ShellOwnership};
 pub mod screenshot;
 pub mod session;
 #[cfg(test)]

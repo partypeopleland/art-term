@@ -1,6 +1,7 @@
 """Direct Screen UI on an owned emulator: native IPC, real HTTP MCP A/B, no AI."""
 import argparse,base64,hashlib,importlib.util,json,time,tomllib,uuid
 from pathlib import Path
+from connection_management import Connections
 from device import ROOT,PACKAGE,require,wait
 from linux_emulator import LinuxEmulator
 from run import Fixture as PtyFixture
@@ -10,28 +11,38 @@ module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 
 class Screens:
     def __init__(self,suite,a,b):self.suite,self.a,self.b=suite,a,b;self.ids=[]
-    def save(self,fixture):
-        app=self.suite.app
-        app.set('screen-name','Screen '+fixture.name);app.set('screen-url',fixture.url);app.set('screen-token',fixture.token)
-        app.click_text('儲存 Screen','[data-testid=screen-form] button')
-        wait(lambda: not app.evaluate('document.querySelector("[data-testid=screen-name]").disabled'))
-        wait(lambda: app.evaluate('document.querySelectorAll(".saved-screens li").length')==len(self.ids)+1)
-        require(app.evaluate('document.querySelector("[data-testid=screen-token]").value')=='','Screen token input retained')
-        raw=self.suite.device.store();doc=tomllib.loads(raw.decode('utf-8-sig'))
-        require(doc['schema_version']==6 and len(doc['connections'])==1,'Screen write lost Host or schema6')
-        require(self.a.token.encode() not in raw and self.b.token.encode() not in raw,'plaintext Screen token in store')
-        desktop=next(item for item in doc['desktops'] if item['name']=='Screen '+fixture.name)
-        require(desktop.get('token_ciphertext'),'encrypted token missing')
-        self.ids.append(desktop['id'])
+    def connections(self):
+        connection = Connections(self.suite.device, self.suite.fixture, self.suite.output)
+        connection.app = self.suite.app
+        return connection
+
+    def save(self, fixture):
+        saved = self.connections().save('screen', 'Screen ' + fixture.name, fixture.url, fixture.token)
+        raw = self.suite.device.store()
+        document = tomllib.loads(raw.decode('utf-8-sig'))
+        require(document['schema_version'] == 6 and len(document['connections']) == 1,
+                'Screen write lost Host or schema6')
+        require(self.a.token.encode() not in raw and self.b.token.encode() not in raw,
+                'plaintext Screen token in store')
+        require(saved.get('token_ciphertext'), 'encrypted token missing')
+        self.ids.append(saved['id'])
+
     def catalog(self):
-        s=self.suite;s.settings();wait(lambda:s.app.has('[data-testid=screen-form]'))
-        self.save(self.a);self.save(self.b)
-        require(not self.a.events and not self.b.events,'saving/listing Screens contacted MCP')
-        s.app.close();s.device.stop();s.launch();s.page('Main')
-        wait(lambda:s.app.has('[data-testid="screen-'+self.ids[1]+'"]'))
-        require(s.app.profiles()==[s.profile],'Screen restart changed Host metadata')
-        require(s.app.text('[data-testid=cat-screens] .section-count')=='02','Screen count absent')
-        return {'keystoreScreensRestart':True,'hostPreserved':True,'metadataOnlyList':True,'encryptedTokenNoReadback':True}
+        s = self.suite
+        self.connections().settings()
+        self.save(self.a)
+        self.save(self.b)
+        require(not self.a.events and not self.b.events, 'saving/listing Screens contacted MCP')
+        s.app.close()
+        s.device.stop()
+        s.launch()
+        s.page('Main')
+        wait(lambda: s.app.has('[data-testid="screen-' + self.ids[1] + '"]'))
+        require(s.app.profiles() == [s.profile], 'Screen restart changed Host metadata')
+        require(s.app.text('[data-testid=cat-screens] .section-count') == '02', 'Screen count absent')
+        return {'keystoreScreensRestart': True, 'hostPreserved': True,
+                'metadataOnlyList': True, 'encryptedTokenNoReadback': True}
+
     def choose(self,index,fixture):
         s=self.suite;a=s.app
         a.tap('desktop-toggle');wait(lambda:a.has('[data-testid=screen-picker]'))
@@ -56,11 +67,32 @@ class Screens:
         require(after==before,'direct refresh created a Runtime screenshot Shell')
         inputs=''.join(item['input'] for item in s.fixture.snapshot()['sessions'].values())
         require(base64.b64encode(self.a.image).decode() not in inputs and base64.b64encode(self.b.image).decode() not in inputs,'MCP image relayed through PTY')
-        a.tap('desktop-toggle');wait(lambda:a.has('[data-testid=screen-picker]'));a.tap('clear-screen')
-        wait(lambda:not a.has('.preview img'))
-        wait(lambda:'預覽已停止' in a.text('.preview'))
-        wait(lambda:not self.a.sessions and not self.b.sessions)
-        return {'nativeDirectScreenshotA':True,'nativeDirectScreenshotBSse':True,'previewWithoutAdapter':True,'noRuntimeScreenshotShell':True,'noImageInPty':True,'clearStopsPreview':True}
+        def cleared():
+            return sum(event.get('method') == 'tools-control' and event.get('action') == 'clear'
+                       and event.get('binding') == s.work for event in s.fixture.snapshot()['events'])
+
+        before_clear = cleared()
+        self.connections().settings()
+        self.connections().action(self.ids[1], 'edit')
+        wait(lambda: a.has('[data-testid=runtime-host-form]'))
+        require(a.evaluate('document.querySelector("[data-testid=credential]").value') == '',
+                'editing disclosed the Screen token')
+        a.set('name', 'Screen B updated')
+        a.click('[data-testid=runtime-host-form] button[type=submit]')
+        wait(lambda: not a.has('[data-testid=runtime-host-form]'))
+        s.page('Connect')
+        wait(lambda: not a.has('.preview img'))
+        a.tap('desktop-toggle')
+        wait(lambda: a.has('[data-testid=screen-picker]'))
+        wait(lambda: '仍可能沿用舊授權' in a.text('[data-testid=screen-picker]'))
+        require(cleared() == before_clear, 'editing silently cleared the remote tools')
+        a.tap('clear-screen')
+        wait(lambda: not a.has('[data-testid=screen-picker]'))
+        wait(lambda: cleared() == before_clear + 1)
+        wait(lambda: not self.a.sessions and not self.b.sessions)
+        return {'nativeDirectScreenshotA': True, 'nativeDirectScreenshotBSse': True,
+                'previewWithoutAdapter': True, 'noRuntimeScreenshotShell': True, 'noImageInPty': True,
+                'screenEditStopsPreviewWithoutSilentClear': True, 'explicitClearReachesSameShell': True}
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--apk',required=True,type=Path);args=parser.parse_args()

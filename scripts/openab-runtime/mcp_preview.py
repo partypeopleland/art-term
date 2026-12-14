@@ -1,14 +1,19 @@
 #!/usr/bin/python3
 """Observation-only MCP desktop bridge. Trusted image/env inputs; no host access."""
 import base64
+import ipaddress
 import json
 import os
+import socket
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
 MAX_REPLY = 16 * 1024 * 1024
 MAX_IMAGE = 8 * 1024 * 1024
+TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
+TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
 class RefuseRedirect(urllib.request.HTTPRedirectHandler):
@@ -21,14 +26,28 @@ def require(ok):
         raise ValueError("invalid desktop response")
 
 
+def preview_endpoints(url):
+    require(len(url) <= 2048 and url == url.strip()
+            and "\\" not in url and not any(ord(ch) < 33 or ord(ch) == 127 for ch in url))
+    parsed = urllib.parse.urlsplit(url)
+    require(parsed.scheme in ("http", "https") and parsed.hostname
+            and "@" not in parsed.netloc and not parsed.query and not parsed.fragment
+            and parsed.path == "/mcp")
+    if parsed.scheme == "https":
+        return [url], parsed.netloc
+    port = parsed.port or 80
+    addresses = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    ips = list(dict.fromkeys(ipaddress.ip_address(item[4][0]) for item in addresses))
+    require(ips and all(ip.is_loopback or ip in TAILNET_V4 or ip in TAILNET_V6 for ip in ips))
+    # Connect using only the already validated numeric addresses. Keep the
+    # original Host header for servers that route by hostname.
+    authorities = [f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}" for ip in ips]
+    return [parsed._replace(netloc=authority).geturl() for authority in authorities], parsed.netloc
+
+
 class Mcp:
     def __init__(self):
-        self.url = os.environ["ART_TERM_DESKTOP_MCP_URL"]
-        parsed = urllib.parse.urlsplit(self.url)
-        require(parsed.scheme in ("http", "https") and parsed.hostname
-                and not parsed.username and not parsed.password
-                and not parsed.query and not parsed.fragment
-                and parsed.path == "/mcp" and len(self.url) <= 2048)
+        self.endpoints, self.host = preview_endpoints(os.environ["ART_TERM_DESKTOP_MCP_URL"])
         self.token = os.environ["HANDS_MCP_TOKEN"]
         require(0 < len(self.token) <= 4096 and self.token.isascii()
                 and not any(ord(c) < 33 or ord(c) > 126 for c in self.token))
@@ -46,6 +65,16 @@ class Mcp:
         self.version = negotiated
         self.call("notifications/initialized", None, notification=True)
 
+    def open(self, payload, headers):
+        for index, endpoint in enumerate(self.endpoints):
+            request = urllib.request.Request(endpoint, payload, headers)
+            try:
+                return self.opener.open(request, timeout=5)
+            except urllib.error.URLError as error:
+                if index == len(self.endpoints) - 1 or not isinstance(error.reason, ConnectionRefusedError):
+                    raise
+        raise ValueError("no desktop MCP address")
+
     def call(self, method, params, notification=False):
         self.counter += 1
         payload = {"jsonrpc": "2.0", "method": method}
@@ -53,14 +82,13 @@ class Mcp:
             payload["id"] = self.counter
         if params is not None:
             payload["params"] = params
-        headers = {"Authorization": "Bearer " + self.token,
+        headers = {"Authorization": "Bearer " + self.token, "Host": self.host,
                    "Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream",
                    "MCP-Protocol-Version": self.version}
         if self.session is not None:
             headers["Mcp-Session-Id"] = self.session
-        request = urllib.request.Request(self.url, json.dumps(payload).encode(), headers)
-        with self.opener.open(request, timeout=5) as response:
+        with self.open(json.dumps(payload).encode(), headers) as response:
             length = response.headers.get("Content-Length")
             require(length is None or 0 <= int(length) <= MAX_REPLY)
             data = response.read(MAX_REPLY + 1)

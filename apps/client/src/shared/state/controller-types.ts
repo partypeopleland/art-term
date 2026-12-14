@@ -63,6 +63,7 @@ export interface TabState {
   /** Set on pane child tabs: key of the owning split-view tab. */
   paneOf: string | null
   wantDesktop: boolean
+  allowTakeover?: boolean
   closed: boolean
   writeBuf: number[]
   writing: boolean

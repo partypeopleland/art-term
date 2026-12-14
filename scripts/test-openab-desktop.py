@@ -7,14 +7,17 @@ filesystem preserving Linux owner/private modes; never weakens permission checks
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ASSETS = Path(__file__).resolve().parent / 'openab-runtime'
 sys.path.insert(0, str(ASSETS))
 import host_bundle as B
 import desktop_bundle as D
+from mcp_preview import preview_endpoints
 
 
 class FakePlatform:
@@ -71,7 +74,7 @@ class DesktopTests(unittest.TestCase):
                                str(self.root / 'config.toml') + '\n').encode())
         self.unit.chmod(0o600)
         self.config = self.parent / 'desktop-config.json'
-        B.durable_json(self.config, dict(mcp_url='http://192.0.2.10:8795/mcp', mcp_token='fixture-token'))
+        B.durable_json(self.config, dict(mcp_url='http://100.64.0.10:8795/mcp', mcp_token='fixture-token'))
         raw = b'a' * 64
         files = dict(credential=raw + b'\n', **{'openab-pty': b'official-binary',
                 'shell': b'#!/bin/bash\n', 'preview.py': b'#!/usr/bin/python3\n', 'mcp_preview.py': b'#!/usr/bin/python3\n',
@@ -91,6 +94,24 @@ class DesktopTests(unittest.TestCase):
     def env_bytes(self):
         return D.environment(B, self.config)
 
+    def test_configuration_rejects_plaintext_outside_supported_addresses(self):
+        B.durable_json(self.config, dict(mcp_url='http://192.0.2.10:8795/mcp', mcp_token='fixture-token'))
+        with self.assertRaises(B.Refusal):
+            D.configuration(B, self.config)
+
+    def test_plaintext_uses_only_pinned_local_or_tailnet_addresses(self):
+        endpoint = 'http://screen.test:8795/mcp'
+        allowed = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('100.64.0.10', 8795))
+        rejected = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('192.0.2.10', 8795))
+        with patch('mcp_preview.socket.getaddrinfo', return_value=[allowed, rejected]):
+            with self.assertRaises(ValueError):
+                preview_endpoints(endpoint)
+        with patch('mcp_preview.socket.getaddrinfo', return_value=[allowed]):
+            self.assertEqual(preview_endpoints(endpoint),
+                             (['http://100.64.0.10:8795/mcp'], 'screen.test:8795'))
+        self.assertEqual(preview_endpoints('https://screen.test/mcp'),
+                         (['https://screen.test/mcp'], 'screen.test'))
+
     def test_enable_writes_env_and_manifest_without_service_touch(self):
         before = dict(self.platform.__dict__)
         self.tx.enable(self.config)
@@ -104,7 +125,7 @@ class DesktopTests(unittest.TestCase):
     def test_enable_noop_and_settings_change_refusal(self):
         self.tx.enable(self.config)
         self.tx.enable(self.config)
-        B.durable_json(self.config, dict(mcp_url='http://192.0.2.10:8795/mcp', mcp_token='different-token'))
+        B.durable_json(self.config, dict(mcp_url='http://100.64.0.10:8795/mcp', mcp_token='different-token'))
         with self.assertRaises(B.Refusal):
             self.tx.enable(self.config)
 
@@ -178,10 +199,10 @@ class DesktopTests(unittest.TestCase):
 
     def test_configuration_fail_fast_before_side_effects(self):
         cases = [dict(mcp_url='http://192.0.2.10:8795', mcp_token='fixture-token'),
-                 dict(mcp_url='http://192.0.2.10:8795/mcp/', mcp_token='fixture-token'),
+                 dict(mcp_url='http://100.64.0.10:8795/mcp/', mcp_token='fixture-token'),
                  dict(mcp_url='http://192.0.2.10:8795/nested/mcp', mcp_token='fixture-token'),
                  dict(mcp_url='http://' + 'a' * 2042 + '/mcp', mcp_token='fixture-token'),
-                 dict(mcp_url='http://192.0.2.10:8795/mcp', mcp_token='a' * 4096 + '=')]
+                 dict(mcp_url='http://100.64.0.10:8795/mcp', mcp_token='a' * 4096 + '=')]
         for value in cases:
             B.durable_json(self.config, value)
             with self.assertRaises(B.Refusal):

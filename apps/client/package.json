@@ -21,11 +21,22 @@
     "@tauri-apps/cli": "2.12.1",
     "@types/node": "^24.0.0",
     "@vitejs/plugin-vue": "6.0.9",
-    "@vue/test-utils": "2.5.1",
+    "@vue/test-utils": "2.6.0",
     "jsdom": "30.0.1",
     "typescript": "5.9.3",
-    "vite": "8.3.1",
-    "vitest": "5.0.2",
+    "vite": "8.4.2",
+    "vitest": "5.1.2",
     "vue-tsc": "3.3.11"
+  },
+  "overrides": {
+    "js-beautify": {
+      "glob": "15.0.3"
+    },
+    "editorconfig": {
+      "minimatch": "11.0.12"
+    },
+    "jsdom": {
+      "undici": "8.14.1"
+    }
   }
 }

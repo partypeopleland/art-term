@@ -4,9 +4,11 @@
 // shared runtime Host settings. Tabs/poll/preview rules live in the
 // shared createAppController.
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { NativeHistoryKey, NativeKeyboardKey, NativeSwipeKey, type NativeHistoryReader } from '../shared/terminal/native'
+import { NativeHistoryKey, NativeKeyboardKey, NativeReaderViewKey, NativeSwipeKey, type NativeHistoryReader } from '../shared/terminal/native'
 import { createNativeHistoryReader, listenKeyboardVisibility } from './history'
+import NativeTerminalReader from './NativeTerminalReader.vue'
 import { createMobileInput, type SpecialKey } from './input'
+import { encodeTerminalPaste } from '../shared/terminal/paste'
 import {
   createAppController,
   type AppController,
@@ -54,9 +56,10 @@ const controller: AppController = createAppController(
 )
 // Production loads this after identifying Android; browser preview aliases native IPC.
 const voice = createVoiceController(props.voicePlugin ?? createTauriVoicePlugin(), props.voicePlugin ? { isTauri: () => true } : {})
-const input = createMobileInput()
+const input = createMobileInput(showUnsafePasteNotice)
 if (props.nativeHistoryFactory !== null) {
   provide(NativeHistoryKey, props.nativeHistoryFactory ?? createNativeHistoryReader)
+  provide(NativeReaderViewKey, NativeTerminalReader)
 }
 defineExpose({ controller })
 
@@ -275,11 +278,21 @@ function tapCtrl(): void {
 
 function composerSend(withEnter: boolean): void {
   const tab = activeTab.value
-  const text = composerText.value + (withEnter ? '\r' : '')
+  const encoded = encodeTerminalPaste(composerText.value, tab?.term?.bracketedPasteMode?.() ?? false)
+  if (encoded === null) {
+    showUnsafePasteNotice()
+    return
+  }
+  const text = encoded + (withEnter ? '\r' : '')
   composerOpen.value = false
   composerText.value = ''
   if (tab && text) controller.sendInput(tab, text)
   tab?.term?.focus()
+}
+
+function showUnsafePasteNotice(): void {
+  const tab = activeTab.value
+  if (tab) tab.notice = '貼上內容含無法安全送出的控制字元'
 }
 
 function pickTarget(host: HostUiState, target: TargetDto, withDesktop: boolean): void {

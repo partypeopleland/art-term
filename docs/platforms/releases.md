@@ -82,7 +82,7 @@ Repository 必須允許 GitHub Actions 執行。Workflow 僅在發布 job 要求
 
 Rust 編譯使用平台隔離的 Cargo 快取；Android 另保留 Gradle dependency／wrapper 快取。簽章資料僅存放在當次 runner 的臨時簽章目錄，不加入快取。
 
-## Windows updater 簽章
+## Windows 與 Linux 更新簽章
 
 Tauri updater 使用獨立的 minisign keypair，不是 Android keystore，也不是 Authenticode。私鑰只可由授權維護者在可信任環境產生並設為 repository secret；公開金鑰才會寫入 App 設定（由 Windows updater PR 負責），不得把私鑰放進 Git、Issue、PR、log 或訊息。
 
@@ -151,3 +151,5 @@ Workflow 執行正式編譯、APK 簽章／版本／ABI／16KB alignment 與既�
 - [Windows 建置](windows.md)、[Android 建置與簽章](android.md)
 - [GitHub Release CLI](https://cli.github.com/manual/gh_release_create)
 - [Tauri Android 簽章](https://v2.tauri.app/distribute/sign/android/)
+
+Linux TUI 與 Windows updater 共用 App 設定中的 minisign 公鑰。Tag 發布會使用同一個 Tauri signer 私鑰替 `SHA256SUMS.txt` 產生 `SHA256SUMS.txt.sig`。TUI 先核對簽章與簽入的發行版本，再信任清單中的 Linux 封裝及 manifest 雜湊，最後核對解出的執行檔。缺少簽章的版本無法從新版 TUI 自動安裝。

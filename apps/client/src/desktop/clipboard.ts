@@ -1,4 +1,5 @@
 import type { TabState } from '../shared/state/controller'
+import { encodeTerminalPaste } from '../shared/terminal/paste'
 
 interface DesktopClipboardDeps {
   activeTab(): TabState | null
@@ -39,25 +40,24 @@ export function createDesktopClipboard(deps: DesktopClipboardDeps) {
     let text: string
     try { text = await deps.readText() }
     catch { deps.notice('無法讀取剪貼簿'); return }
+    sendPaste(tab, text)
+  }
+
+  function sendPaste(tab: TabState, text: string): void {
     if (!text || !isLive(tab) || deps.activeTab() !== tab) return
-    // Terminal input is a byte stream. Outside bracketed paste, CR/LF can
-    // execute a shell command; control codes can also escape paste framing.
-    if (text.includes('\x1b') || text.includes('\0') || text.includes('\x7f') || /[\x01-\x08\x0b-\x0c\x0e-\x1f]/.test(text)) {
+    const encoded = encodeTerminalPaste(text, tab.term!.bracketedPasteMode?.() ?? false)
+    if (encoded === null) {
       deps.notice('剪貼簿含無法安全貼上的控制字元')
       return
     }
-    if (/[\r\n\t]/.test(text)) {
-      if (!tab.term!.bracketedPasteMode?.()) {
-        // GNU Readline's quoted-insert (Ctrl+V) inserts the following
-        // newline into the editing buffer rather than accepting the line.
-        // Other remote programs may interpret this byte stream differently.
-        deps.send(tab, text.replace(/[\r\n\t]/g, character => `\x16${character}`))
-      } else {
-        deps.send(tab, `\x1b[200~${text}\x1b[201~`)
-      }
-    } else {
-      deps.send(tab, text)
-    }
+    deps.send(tab, encoded)
+  }
+
+  function handlePaste(event: ClipboardEvent): void {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    const tab = deps.activeTab()
+    if (isLive(tab)) sendPaste(tab, event.clipboardData?.getData('text/plain') ?? '')
   }
 
   function handleKey(event: KeyboardEvent): boolean {
@@ -78,5 +78,5 @@ export function createDesktopClipboard(deps: DesktopClipboardDeps) {
     return true
   }
 
-  return { handleKey, selectionFinished }
+  return { handleKey, handlePaste, selectionFinished }
 }

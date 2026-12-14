@@ -204,7 +204,11 @@ impl App {
                 }
             }
             Some(TreeAction::Shell(_, shell)) => {
-                self.open_shell(*shell, false);
+                if art_term_core::openab::is_auxiliary_shell_name(&shell.selection.binding().name) {
+                    self.show_modal(Modal::Confirm(Confirm::DeleteShell(*shell)));
+                } else {
+                    self.open_shell(*shell, false);
+                }
             }
             Some(TreeAction::Screen(index)) => self.bind_screen(index + 1),
             None => (),

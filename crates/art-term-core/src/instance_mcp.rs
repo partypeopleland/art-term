@@ -86,6 +86,23 @@ fn trusted_http(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether a Screen form should warn that a non-loopback URL uses plain HTTP.
+/// This is a presentation hint; connection policy still checks resolved addresses.
+pub fn screen_uses_remote_http(raw_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name.trim_end_matches('.') != "localhost",
+        None => false,
+    }
+}
+
 /// Incremental SSE event splitter. `feed` accepts arbitrary chunking —
 /// including splits inside a `\r\n` terminator or a `\r\n\r\n` boundary —
 /// and returns each completed event block exactly once. Scanning resumes

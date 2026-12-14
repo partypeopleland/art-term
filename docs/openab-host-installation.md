@@ -217,8 +217,8 @@ binary.chmod(0o700)
 result = subprocess.run([str(binary), '--generate-admin-credential'], check=True, capture_output=True, text=True)
 credential = re.search(r'^credential: ([a-f0-9]{64})$', result.stdout, re.M).group(1)
 verifier = re.search(r'^admin_credential_hash = "(sha256:[a-f0-9]{64})"$', result.stdout, re.M).group(1)
-(root / 'credential').write_text(credential + '\n')
-(root / 'credential').chmod(0o600)
+with open('/dev/tty', 'w') as terminal:
+    print(credential, file=terminal, flush=True)
 (root / 'shell').write_text('#!/bin/bash\nexec /bin/bash -i\n')
 (root / 'shell').chmod(0o700)
 config = f'''[pty]
@@ -240,7 +240,7 @@ subprocess.run([str(binary), '--validate-projection', str(root / 'config.toml')]
 PY_RUNTIME
 ```
 
-`tls_terminated_upstream = true` 只適用於接下來確實建立的 TLS 入口，不表示可把 HTTP 裸露到 LAN。管理 credential 保存在 `0600` 檔案，由擁有者在自己的互動終端讀取並填入 App；不要貼到聊天、issue、日誌或版本庫。既有安裝不要重產 credential。
+`tls_terminated_upstream = true` 只適用於接下來確實建立的 TLS 入口，不表示可把 HTTP 裸露到 LAN。管理 credential 只在首次設定時交付到擁有者的互動終端，請存入密碼管理器並填入 App；不要貼到聊天、issue、日誌或版本庫。既有安裝不要重產 credential。
 
 準備 `server.crt`、`server.key`，放入 `$runtime`，private key 為 `0600`。正常驗證時，憑證須由 client 信任的 CA 簽發、在有效期內且符合網址；IP 網址須有對應的 **IP address SAN**，只填 CN 不足以通過檢查。client 使用內建 CA 清單，匯入 Windows 或瀏覽器的自建 CA 不會自動被 art-term 信任。
 

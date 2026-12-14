@@ -10,6 +10,8 @@ name = "art-term"
 path = "src/main.rs"
 
 [target.'cfg(unix)'.dependencies]
+flate2 = "1"
+tar = "0.4.46"
 art-term-core = { path = "../art-term-core" }
 anyhow.workspace = true
 tokio.workspace = true
@@ -28,6 +30,7 @@ aes-gcm = { version = "=0.10.3", features = ["zeroize"] }
 getrandom = "=0.3.4"
 zeroize = "1.8"
 base64 = "0.22"
+minisign-verify = "0.3"
 uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 libc = "0.2"

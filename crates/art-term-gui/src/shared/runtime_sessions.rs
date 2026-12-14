@@ -197,7 +197,7 @@ fn shell_label(name: &str) -> String {
 }
 
 fn ownership_key(profile: &art_term_core::openab::profiles::HostProfile) -> String {
-    format!("{}:{}:{}", profile.id, profile.revision, profile.base_url)
+    format!("{}:{}", profile.id, profile.base_url)
 }
 impl ShellOwnership for OwnedShells {
     fn mark(&self, name: &str) -> Result<(), SessionError> {
@@ -335,7 +335,17 @@ pub async fn gui_runtime_sessions(
                 .is_some_and(|names| names.contains(&item.name))
         {
             let binding = SessionBinding::from_list(snapshot.profile.clone(), &list, &item.name)?;
-            targets.push(sessions.issue(binding, None, item.attached, mapping)?);
+            if art_term_core::openab::is_auxiliary_shell_name(&item.name) {
+                if !item.attached {
+                    let mut target = sessions.issue(binding, None, false, false)?;
+                    target.label = format!("輔助 Shell {}", item.name);
+                    target.phase = "auxiliary".into();
+                    target.running = false;
+                    targets.push(target);
+                }
+            } else {
+                targets.push(sessions.issue(binding, None, item.attached, mapping)?);
+            }
         }
     }
     Ok(HostDto {
@@ -344,6 +354,51 @@ pub async fn gui_runtime_sessions(
         desktop_available: mapping,
         targets,
     })
+}
+
+#[tauri::command]
+pub async fn gui_runtime_cleanup_auxiliary_shell(
+    hosts: State<'_, Arc<RuntimeHosts>>,
+    sessions: State<'_, Arc<RuntimeSessions>>,
+    target_id: String,
+) -> Result<(), HostError> {
+    let target = sessions
+        .targets
+        .lock()
+        .map_err(|_| ApiError::Storage)?
+        .get(&target_id)
+        .cloned()
+        .ok_or(ApiError::StateChanged)?;
+    let binding = target
+        .binding
+        .lock()
+        .map_err(|_| ApiError::Storage)?
+        .clone();
+    if !art_term_core::openab::is_auxiliary_shell_name(&binding.name) {
+        return Err(ApiError::StateChanged.into());
+    }
+    let snapshot = hosts.store()?.snapshot(&binding.profile.id)?;
+    if snapshot.profile != binding.profile {
+        return Err(ApiError::StateChanged.into());
+    }
+    let admin = hosts.admin()?;
+    let list = admin.list(&snapshot).await?;
+    binding.verify_list(&list)?;
+    if !list
+        .sessions
+        .iter()
+        .any(|shell| shell.name == binding.name && !shell.attached)
+        || !hosts.store()?.is_current(&snapshot.profile)?
+    {
+        return Err(ApiError::StateChanged.into());
+    }
+    admin.delete(&snapshot, &binding.name).await?;
+    sessions
+        .targets
+        .lock()
+        .map_err(|_| ApiError::Storage)?
+        .remove(&target_id);
+    Ok(())
 }
 #[tauri::command]
 pub async fn gui_runtime_create_session(

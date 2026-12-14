@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import NativeTerminalReader from '../../mobile/NativeTerminalReader.vue'
-import { NativeHistoryKey, HostTerminalViewport } from '../terminal/native'
+import { NativeReaderViewKey, HostTerminalViewport } from '../terminal/native'
 import type { AppController, TabState } from '../state/controller'
 import type { HostHistoryRequest } from '../terminal/native'
 import { TerminalFactoryKey, createDesktopXtermTerminal, type TerminalHandle } from '../terminal/handle'
@@ -27,7 +26,7 @@ const emit = defineEmits<{ close: []; activate: [] }>()
 const isFocused = () => props.focused ?? props.active
 
 const el = ref<HTMLElement | null>(null)
-const nativeReader = inject(NativeHistoryKey, null) !== null
+const nativeReader = inject(NativeReaderViewKey, null)
 const factory = inject(TerminalFactoryKey, createDesktopXtermTerminal)
 let observer: ResizeObserver | null = null
 let disposed = false
@@ -167,7 +166,7 @@ onBeforeUnmount(() => {
   <div class="pane" data-pane="primary" v-show="active">
     <button v-if="closable" class="pane-close" type="button" :aria-label="closeLabel || '關閉窗格'" @click="emit('close')">×</button>
     <div ref="el" class="term-host" @pointerdown="focusOnPointer" @wheel.capture="onTerminalWheel" @keydown.capture="onTerminalKeydown" />
-    <NativeTerminalReader v-if="nativeReader && active && tab.status === 'live'"
+    <component :is="nativeReader" v-if="nativeReader && active && tab.status === 'live'"
       :key="tab.sessionId ?? tab.key" :terminal="tab.term"
       :history-request="tab.runtime ? historyRequest : undefined" :history-notice="historyNotice"
       :visible="active && readerVisible !== false" />
