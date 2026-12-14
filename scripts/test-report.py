@@ -110,7 +110,7 @@ def record_status(record) -> tuple[str, str]:
                 return value
     if 'passed' in record:
         return ('PASS' if record['passed'] is True else 'FAIL'), ''
-    return ('PASS' if values else 'FAIL'), ''
+    return ('PASS' if values and all(value[0] == 'PASS' for value in values) else 'FAIL'), ''
 
 
 def pending_reason(record) -> str:
@@ -319,20 +319,9 @@ def badge(status: str) -> str:
     return f'<span class="badge {h(status.lower())}">{h(status)}</span>'
 
 
-def with_unverified_scenarios(platform: str, rows: list[dict[str, str]]) -> list[dict[str, str]]:
-    rows = list(rows)
-    for module, code, behavior, _ in SCENARIOS[platform]:
-        if not any(item.get('scenario') == code for item in rows):
-            rows.append(row(module, behavior, 'NOT_RUN',
-                            '本次測試入口沒有對應此情境的可驗證案例。', scenario=code))
-    return rows
-
-
 def render(results: dict[str, list[dict[str, str]]], selected: list[str], source: str, when: str, elapsed: dict[str, float] | None = None) -> str:
     elapsed = elapsed or {}
     results = {p: list(results[p]) for p in PLATFORMS}
-    for platform in selected:
-        results[platform] = with_unverified_scenarios(platform, results[platform])
     counts = {p: {s: sum(r['status'] == s for r in results[p])
                   for s in ('PASS', 'FAIL', 'NOT_RUN')} for p in PLATFORMS}
     symbols = {'PASS': '✓', 'FAIL': '✗', 'NOT_RUN': '–'}
@@ -360,12 +349,13 @@ def render(results: dict[str, list[dict[str, str]]], selected: list[str], source
                     duration = item.get('duration') or ('pending' if status == 'NOT_RUN' else '耗時未記錄')
                     reason = f'<pre class="pending-reason">原因：{h(item.get("error") or "測試入口未提供未執行原因")}</pre>' if status == 'NOT_RUN' else ''
                     source_name = item.get('source') or '測試入口未提供檔案出處'
+                    passed_note = f'<pre class="pass-note">{h(item["error"])}</pre>' if status == 'PASS' and item.get('error') else ''
                     error = (f'<pre class="error">ERROR · 來源：{h(source_name)}\n'
                              f'{h(item["error"] or "測試入口未提供錯誤原文")}</pre>') if status == 'FAIL' else reason
                     lines.append(f'<article class="test-line" data-status="{h(status)}">'
                                  f'<span class="mark {h(status.lower())}" aria-label="{h(status)}">{symbols[status]}</span>'
                                  f'<span class="test-name">{h(item["name"])}</span>'
-                                 f'<span class="duration">{h(duration)}</span>{error}</article>')
+                                 f'<span class="duration">{h(duration)}</span>{error}{passed_note}</article>')
                 modules.append(f'<div class="module"><h5>{h(module)}</h5>{"".join(lines)}</div>')
             groups.append(f'<section class="scenario-group"><h4>{h(code + " · " if code else "")}'
                           f'{h(behavior)}</h4>{"".join(modules)}</section>')
@@ -373,11 +363,14 @@ def render(results: dict[str, list[dict[str, str]]], selected: list[str], source
         total = f'{elapsed[platform]:.1f}s' if platform in elapsed else '總耗時未記錄'
         summary = (f'{stats["PASS"]} passing · {stats["FAIL"]} failing · '
                    f'{stats["NOT_RUN"]} pending · {total}')
+        covered = {item.get('scenario') for item in results[platform] if item.get('scenario') and item['status'] != 'NOT_RUN'}
+        gaps = [(code, behavior) for _, code, behavior, _ in scenario_list if code not in covered]
+        gap_html = ''.join(f'<li>{h(code)} · {h(behavior)}</li>' for code, behavior in gaps)
         panels.append(f'<section class="panel" id="tab-{platform}" role="tabpanel" hidden>'
                       f'<div class="panel-title"><h2>{h(TITLES[platform])}</h2><p>{h(summary)}</p></div>'
                       f'<div class="columns"><aside><h3>測試情境清單</h3>'
                       f'<p class="hint">每條情境說明正在保護的行為。</p>'
-                      f'<ul class="scenarios">{left}</ul></aside>'
+                      f'{left}<h3>設計情境覆蓋缺口（非本次測試列）</h3><p class="hint">{len(gaps)} 項尚無可對應的 runner 證據；不計入本次退出碼。</p><ul class="scenarios">{gap_html}</ul></aside>'
                       f'<div class="terminal"><div class="terminal-bar"><span class="dots">● ● ●</span>'
                       f'<span>{h(TITLES[platform])} / test report</span></div>'
                       f'<div class="terminal-body"><div class="results-head"><h3>本次測試報告</h3>'
@@ -396,11 +389,11 @@ def render(results: dict[str, list[dict[str, str]]], selected: list[str], source
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:1280px;margin:auto;padding:28px}h1{margin:0 0 8px}h2,h3,h4,h5{margin:0}p{line-height:1.5}.hint,.meta{color:var(--muted)}
 .tabs{display:flex;gap:6px;overflow:auto;border-bottom:1px solid var(--line);margin:24px 0}.tabs button{border:0;border-bottom:3px solid transparent;background:none;color:var(--ink);padding:12px 16px;cursor:pointer;white-space:nowrap;font:inherit}.tabs button[aria-selected=true]{border-color:#3784df;font-weight:700}.panel-title{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
 aside,.card,.intro{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:18px}aside{align-self:start}.scenarios{list-style:none;padding:0;margin:10px 0 0}.scenarios li{padding:13px 0;border-top:1px solid var(--line)}.scenarios p{margin:5px 0 0;color:var(--muted)}
-.terminal{min-width:0;overflow:hidden;border-radius:10px;border:1px solid #33362c;background:#171a17;color:#d7e0d2;font:14px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}.terminal-bar{display:flex;align-items:center;gap:20px;padding:10px 16px;background:#20251e;color:#b3ae9c;border-bottom:1px solid #33362c}.dots{color:#ef7272;letter-spacing:3px}.terminal-body{padding:20px}.results-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:20px}.results-head label{font-size:13px;cursor:pointer}.scenario-group{margin:0 0 24px}.scenario-group h4{color:#a8e063;margin-bottom:9px}.module{margin:0 0 12px 14px}.module h5{color:#a8e063;font-weight:600;margin-bottom:4px}.test-line{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:8px;padding:3px 0 3px 14px;align-items:start}.mark.pass{color:#6fce8f}.mark.fail{color:#ff7a72}.mark.not_run{color:#d0a34b}.test-name{overflow-wrap:anywhere}.duration{color:#91a2b7;white-space:nowrap}.pending-reason{grid-column:2/4;margin:4px 0 8px;color:#d0a34b;white-space:pre-wrap}.error{grid-column:2/4;margin:4px 0 10px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;background:#302027;color:#ffc0bd;border-left:3px solid #ff7777}.terminal-summary{border-top:1px solid #405067;padding-top:13px;color:#dce9f8;font-weight:700}
+.terminal{min-width:0;overflow:hidden;border-radius:10px;border:1px solid #33362c;background:#171a17;color:#d7e0d2;font:14px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace}.terminal-bar{display:flex;align-items:center;gap:20px;padding:10px 16px;background:#20251e;color:#b3ae9c;border-bottom:1px solid #33362c}.dots{color:#ef7272;letter-spacing:3px}.terminal-body{padding:20px}.results-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:20px}.results-head label{font-size:13px;cursor:pointer}.scenario-group{margin:0 0 24px}.scenario-group h4{color:#a8e063;margin-bottom:9px}.module{margin:0 0 12px 14px}.module h5{color:#a8e063;font-weight:600;margin-bottom:4px}.test-line{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:8px;padding:3px 0 3px 14px;align-items:start}.mark.pass{color:#6fce8f}.mark.fail{color:#ff7a72}.mark.not_run{color:#d0a34b}.test-name{overflow-wrap:anywhere}.duration{color:#91a2b7;white-space:nowrap}.pass-note{grid-column:2/4;margin:4px 0 8px;color:#8fe0a8;white-space:pre-wrap}.pending-reason{grid-column:2/4;margin:4px 0 8px;color:#d0a34b;white-space:pre-wrap}.error{grid-column:2/4;margin:4px 0 10px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;background:#302027;color:#ffc0bd;border-left:3px solid #ff7777}.terminal-summary{border-top:1px solid #405067;padding-top:13px;color:#dce9f8;font-weight:700}
 .scenario-module{margin-top:18px}.scenario-module h4{color:#0e6b4f;border-bottom:1px solid var(--line);padding-bottom:6px}.test-line[hidden],.module[hidden],.scenario-group[hidden]{display:none!important}@media(prefers-color-scheme:dark){:root{--bg:#131511;--paper:#1c1f1a;--ink:#eceade;--muted:#b3ae9c;--line:#33362c}.terminal{background:#0b0d0b}.scenario-module h4{color:#4cc79b}}.badge{border-radius:20px;padding:3px 9px;font-size:.78rem;font-weight:700;background:#d6eadb;color:#155c30}.badge.fail{background:#f8d5d4;color:#8c2222}.badge.not_run{background:#ece6d6;color:#68541b}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}.card{display:grid;gap:8px}.card small{color:var(--muted)}code{display:block;background:var(--paper);border:1px solid var(--line);padding:12px;margin:8px 0;overflow:auto}
 @media(max-width:760px){main{padding:16px}.columns,.cards{grid-template-columns:1fr}.terminal-body{padding:14px}.test-line{grid-template-columns:18px minmax(0,1fr)}.duration{grid-column:2}.error{grid-column:2}}
 '''
-    return f'''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>art-term 測試報告</title><style>{style}</style></head><body><main><h1>art-term 測試報告</h1><p class="meta">產生時間：{h(when)} · 來源：{h(source)} · 本次選擇：{h(', '.join(selected))}</p><nav class="tabs" role="tablist" aria-label="報告分頁"><button role="tab" aria-selected="true" aria-controls="tab-overview">總覽</button><button role="tab" aria-selected="false" aria-controls="tab-win">Windows</button><button role="tab" aria-selected="false" aria-controls="tab-apk">Android APK</button><button role="tab" aria-selected="false" aria-controls="tab-host">Linux Host</button><button role="tab" aria-selected="false" aria-controls="tab-commands">指令與落地</button></nav><section class="panel" id="tab-overview" role="tabpanel"><div class="intro"><h2>本次執行摘要</h2><p>只有這次選定的平台有執行結果；其他平台標示未執行。PASS 僅表示對應入口當次通過，不代表真機或未列出的測試已驗證。</p></div><div class="cards">{overall}</div></section>{''.join(panels)}<section class="panel" id="tab-commands" role="tabpanel" hidden><div class="intro"><h2>指令與落地</h2><p>從專案根目錄選擇改動的平台執行；<code>all</code> 必須明確指定，且需要各平台對應主機。未具備環境的平台會標成 NOT_RUN，整體回傳非零。</p>{commands}<p>最新報告：<code>docs/test-reports/latest/index.html</code>。每次執行覆寫；報告是本機產物，不自動提交或傳送。</p><p>Windows 原生／WebView2、Android 模擬器與實機、Linux 官方 Runtime 各有不同環境門檻。請參照 docs/platforms/ 下的回歸測試說明。</p></div></section></main><script>const tabs=[...document.querySelectorAll('[role=tab]')];function show(button){{for(const tab of tabs){{const selected=tab===button;tab.setAttribute('aria-selected',selected);document.getElementById(tab.getAttribute('aria-controls')).hidden=!selected}}}}for(const tab of tabs)tab.addEventListener('click',()=>show(tab));for(const box of document.querySelectorAll('.failed-only'))box.addEventListener('change',()=>{{const terminal=box.closest('.terminal');for(const item of terminal.querySelectorAll('.test-line'))item.hidden=box.checked&&item.dataset.status!=='FAIL';for(const module of terminal.querySelectorAll('.module'))module.hidden=box.checked&&!module.querySelector('.test-line[data-status="FAIL"]');for(const group of terminal.querySelectorAll('.scenario-group'))group.hidden=box.checked&&!group.querySelector('.test-line[data-status="FAIL"]')}})</script></body></html>'''
+    return f'''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>art-term 測試報告</title><style>{style}</style></head><body><main><h1>art-term 測試報告</h1><p class="meta">產生時間：{h(when)} · 來源：{h(source)} · 本次選擇：{h(', '.join(selected))}</p><nav class="tabs" role="tablist" aria-label="報告分頁"><button role="tab" aria-selected="true" aria-controls="tab-overview">總覽</button><button role="tab" aria-selected="false" aria-controls="tab-win">Windows</button><button role="tab" aria-selected="false" aria-controls="tab-apk">Android APK</button><button role="tab" aria-selected="false" aria-controls="tab-host">Linux Host</button><button role="tab" aria-selected="false" aria-controls="tab-commands">指令與落地</button></nav><section class="panel" id="tab-overview" role="tabpanel"><div class="intro"><h2>本次執行摘要</h2><p>只有這次選定的平台有執行結果；其他平台標示未執行。PASS 僅表示對應入口當次通過，不代表真機或未列出的測試已驗證。設計情境覆蓋缺口另列於各平台左欄，不計入執行統計。</p></div><div class="cards">{overall}</div></section>{''.join(panels)}<section class="panel" id="tab-commands" role="tabpanel" hidden><div class="intro"><h2>指令與落地</h2><p>從專案根目錄選擇改動的平台執行；<code>all</code> 必須明確指定，且需要各平台對應主機。未具備環境的平台會標成 NOT_RUN，整體回傳非零。</p>{commands}<p>最新報告：<code>docs/test-reports/latest/index.html</code>。每次執行覆寫；報告是本機產物，不自動提交或傳送。</p><p>Windows 原生／WebView2、Android 模擬器與實機、Linux 官方 Runtime 各有不同環境門檻。請參照 docs/platforms/ 下的回歸測試說明。</p></div></section></main><script>const tabs=[...document.querySelectorAll('[role=tab]')];function show(button){{for(const tab of tabs){{const selected=tab===button;tab.setAttribute('aria-selected',selected);tab.tabIndex=selected?0:-1;document.getElementById(tab.getAttribute('aria-controls')).hidden=!selected}}}}show(tabs[0]);for(const tab of tabs){{tab.addEventListener('click',()=>show(tab));tab.addEventListener('keydown',event=>{{let index=tabs.indexOf(tab);if(event.key==='ArrowRight')index=(index+1)%tabs.length;else if(event.key==='ArrowLeft')index=(index-1+tabs.length)%tabs.length;else if(event.key==='Home')index=0;else if(event.key==='End')index=tabs.length-1;else return;event.preventDefault();show(tabs[index]);tabs[index].focus()}})}}for(const box of document.querySelectorAll('.failed-only'))box.addEventListener('change',()=>{{const terminal=box.closest('.terminal');for(const item of terminal.querySelectorAll('.test-line'))item.hidden=box.checked&&item.dataset.status!=='FAIL';for(const module of terminal.querySelectorAll('.module'))module.hidden=box.checked&&!module.querySelector('.test-line[data-status="FAIL"]');for(const group of terminal.querySelectorAll('.scenario-group'))group.hidden=box.checked&&!group.querySelector('.test-line[data-status="FAIL"]')}})</script></body></html>'''
 
 
 def main() -> int:
@@ -417,7 +410,7 @@ def main() -> int:
         for platform in selected:
             print(f'[{platform}] running', flush=True)
             started = time.perf_counter()
-            results[platform] = with_unverified_scenarios(platform, run_platform(platform, scratch))
+            results[platform] = run_platform(platform, scratch)
             elapsed[platform] = time.perf_counter() - started
         source_result = subprocess.run(['git', 'rev-parse', '--short=12', 'HEAD'], cwd=ROOT,
                                        text=True, capture_output=True, check=False)
@@ -431,7 +424,8 @@ def main() -> int:
         temporary = REPORT.with_suffix('.tmp')
         temporary.write_text(render(results, selected, source, when, elapsed), encoding='utf-8')
         temporary.replace(REPORT)
-    failed = any(item['status'] == 'FAIL' for platform in selected for item in results[platform])
+    failed = any(not results[platform] or any(item['status'] == 'FAIL' for item in results[platform])
+                 for platform in selected)
     incomplete = any(item['status'] == 'NOT_RUN' for platform in selected for item in results[platform])
     print(f'Report: {REPORT}')
     print('Result: ' + ('FAIL' if failed else 'NOT_RUN' if incomplete else 'PASS'))
