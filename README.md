@@ -1,3 +1,21 @@
+# art-term（已停止升級開發）
+
+> **本專案已停止升級開發，repo 將封存（archive）保留作歷史參考。**
+>
+> 現在的協作方式已改以 [OpenAB](https://github.com/openabdev/openab) + [Muse](https://muse.ai) 為主，透過下列工具取代 art-term 原本的開發與使用方式：
+>
+> - [openab-pty](https://github.com/openabdev/openab-pty)：遠端 shell / 終端連線
+> - [openab-sb](https://github.com/openabdev/openab-sb)：協作頻道（Room 是 openab-sb 上的協作頻道，無獨立 repo）
+> - [oab-client（openab-client）](https://github.com/openabdev/openab/tree/main/crates/oab-client)：OpenAB client，連接 Discord 等平台即時喚醒 agent
+> - [OpenAB](https://github.com/openabdev/openab)：agent 協作主專案
+> - [Muse](https://muse.ai)：個人 AI 助理，負責協調、派工與回報
+>
+> art-term 不再升級依賴或新增功能；以下為原 README，保留作歷史參考。
+>
+> _art-term is no longer actively developed; collaboration has moved to OpenAB + Muse (openab-pty / openab-sb / oab-client / Room). This repository is archived for historical reference._
+
+---
+
 # art-term
 
 [繁體中文](README.zh-TW.md) · [Download Windows, Android & Ubuntu](https://github.com/partypeopleland/art-term/releases/latest)
